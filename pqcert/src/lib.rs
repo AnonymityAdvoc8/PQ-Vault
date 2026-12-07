@@ -54,6 +54,7 @@ pub mod sig {
                 Scheme::D2 => dilithium2::PublicKey::from_bytes(pk).verify(msg, sig),
                 Scheme::D3 => dilithium3::PublicKey::from_bytes(pk).verify(msg, sig),
                 Scheme::D5 => dilithium5::PublicKey::from_bytes(pk).verify(msg, sig),
+                // built with from_bytes, never deserialised with serde: RUSTSEC-2026-0651 (not affected this way)
                 Scheme::F512 => fal::verify_detached_signature(&fal::DetachedSignature::from_bytes(sig).unwrap(), msg, &fal::PublicKey::from_bytes(pk).unwrap()).is_ok(),
                 Scheme::M44 => {
                     let Ok(enc) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(pk) else { return false };
