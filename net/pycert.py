@@ -43,8 +43,15 @@ def verify_multiproof(root, depth, pos, leaves, proof):
     return pi == len(proof) and len(cur) == 1 and cur[0][1] == root
 
 def num_reveals(signed, proven, lam=128, log2q=64, model='qrom'):
+    """k_rev = ceil(num / log2(signed/proven)), num = lam + log2 q (classical) or lam + 2 log2 q + 4 (QROM); same rule as pqcert.
+    Exact for integer parameters: the smallest k with signed^k >= 2^num * proven^k. The float value only picks the starting
+    point; next to a boundary it is one off (e.g. (2^61 - 1)/2^60 rounds to 2)."""
     num = lam + log2q if model == 'classical' else lam + 2 * log2q + 4
-    return math.ceil(num / math.log2(signed / proven))
+    k = math.ceil(num / math.log2(signed / proven))
+    if num == int(num):
+        while signed ** k < (1 << num) * proven ** k: k += 1
+        while k > 1 and signed ** (k - 1) >= (1 << num) * proven ** (k - 1): k -= 1
+    return k
 
 def coin(j, rs, ra, signed, proven, msg, n):
     d = h(b'CCOK-COIN-v2', L8(j), rs, ra, L8(signed), L8(proven), L8(n), msg)
