@@ -6,7 +6,7 @@ Code, raw results and plotting scripts for the paper
 
 PQ-Vault escrows Ethereum assets in a vault contract whose release path uses only hash-based and ML-DSA (FIPS 204) checks. A quantum-safe proof-of-stake sidechain (QPoS-S) certifies checkpoints with compact certificates. The vault accepts a checkpoint optimistically, and a fraud proof opens a single reveal.
 
-This is a research prototype. It has not been audited and must not hold real funds.
+This is a research prototype. It has not been audited and must not hold real funds. It also relies on third-party code with the same status: the ZKNOX ETHDILITHIUM verifiers of `vault/` call themselves experimental and unaudited, and the `pqcrypto` signature crates used by `net/` and the Falcon backend of `pqcert/` have not been formally audited.
 
 ## Contents
 
@@ -27,9 +27,10 @@ Labels in older result files: the certificate benchmarks `pqcert/results/bench_c
 ## Requirements
 
 - **Rust:** stable (tested with 1.97); `cargo` fetches all crates.
-- **Python:** 3.10 or newer, plus `pip install -r requirements.txt`.
-- **Foundry:** forge 1.5.1 and solc 0.8.30, for `vault/` only.
+- **Python:** 3.10 or newer, plus `pip install -r requirements.txt`. The `vault/` step needs 3.11 or newer for the pinned packages of the reference signer.
+- **Foundry:** forge 1.5.1 and solc 0.8.30, for `vault/` only. The committed gas numbers were measured with forge 1.5.1; other versions report different gas.
 - **git and network access:** to GitHub (ZKNOX verifiers, hash-sig reference implementation) and PyPI.
+- **GNU coreutils:** `net/run_net.sh` needs `timeout` (not in a default macOS installation).
 
 Timings in the paper are single-threaded medians on these machines:
 
@@ -47,13 +48,15 @@ Sizes, reveal counts and gas are machine-independent.
 
 ```bash
 cd pqcert
-cargo test --release                 # unit tests: |P| <= k_rev, unused reveals, FIPS 204 round trip
-cargo build --release
-./run_bench.sh                       # sizes and times, Fig. 2, Tables 5 and 7 -> results/bench_cloud.jsonl
-./run_fips204_crosscheck.sh          # round-3 Dilithium2 vs FIPS 204 ML-DSA-44 -> results/fips204_crosscheck.jsonl
-./run_h384.sh                        # Keccak-384 vs Keccak-256, Table 6 -> results/h384.jsonl
+cargo test --release --locked    # unit tests: |P| <= k_rev, unused reveals, FIPS 204 round trip, exact reveal count
+cargo build --release --locked
+./run_bench.sh                       # sizes and times, Fig. 2, Tables 5 and 7 -> results/bench_cloud_local.jsonl
+./run_fips204_crosscheck.sh          # round-3 Dilithium2 vs FIPS 204 ML-DSA-44 -> results/fips204_crosscheck_local.jsonl
+./run_h384.sh                        # Keccak-384 vs Keccak-256, Table 6 -> results/h384_local.jsonl
 ./target/release/sigbench            # per-signature costs -> results/sigbench.jsonl
 ```
+
+The reproduction scripts write `*_local.*` files next to the committed results, which are the runs reported in the paper and are not overwritten.
 
 To run a single configuration, use `./target/release/bench <D2|D3|D5|F512|M44> <N> <signed fraction> <uniform|lognormal|zipf> <proven fraction or 1/3> <classical|qrom> <reps>`.
 
@@ -64,14 +67,16 @@ The reported sizes come from runs with `proven = floor(0.3333 W)`. `run_bench.sh
 ### Hash-based baseline (`hsbench/`)
 
 ```bash
-cd hsbench && ./run.sh               # clones b-wagn/hash-sig next to this folder, pinned commit
+cd hsbench && ./run.sh               # clones b-wagn/hash-sig next to this folder, pinned commit -> results_hs_local.jsonl
 ```
+
+`hsbench/Cargo.lock` pins the build, including the Plonky3 crates that `hash-sig` takes from git.
 
 ### Network experiment and light clients (`net/`)
 
 ```bash
 cd net
-./run_net.sh                         # N = 128...2048, 5 rounds each -> net_results.jsonl (Sec. 9.4)
+./run_net.sh                         # N = 128...2048, 5 rounds each -> net_results_local.jsonl (Sec. 9.4)
 python3 verify_bench.py cloud        # light-client verification -> vb_*.jsonl
 ```
 
@@ -84,11 +89,11 @@ cd vault && ./setup_and_test.sh
 The script:
 
 1. clones ZKNOX ETHDILITHIUM at the measured commits (NIST verifier `f9f4fe1`, packed verifier `f85ca80`);
-2. generates a real ML-DSA-44 certificate over a 2^16-position attestor list (`gen_vectors.py`, about 45 s);
-3. runs the 17 Foundry tests per verifier;
-4. checks that every gas line equals `results/vault_*_v3.txt`.
+2. generates a real ML-DSA-44 certificate over a 2^16-position attestor list, plus two negative records for the tests (`gen_vectors.py`, about 20 s);
+3. runs the 22 Foundry tests per verifier;
+4. checks the test names and every gas line against `results/vault_*_v4.txt`.
 
-If `binaries.soliditylang.org` is blocked, set `SOLC=/path/to/solc-0.8.30 FORGE_FLAGS=--offline`. `vault/README.md` documents the contract API and the manual steps. `results/previous/` holds the outputs of earlier contract versions.
+The gas numbers are those of forge 1.5.1; other versions report different gas. If `binaries.soliditylang.org` is blocked, set `SOLC=/path/to/solc-0.8.30 FORGE_FLAGS=--offline`. `vault/README.md` documents the contract API and the manual steps. `results/previous/` holds the outputs of earlier contract versions (`v3`: the same contract without events).
 
 ### Leader election (`sim/`)
 
@@ -119,11 +124,13 @@ cd paper && pdflatex PQ-Vault && bibtex PQ-Vault && pdflatex PQ-Vault && pdflate
 
 ## Verified for this release (October 2026)
 
+The rows changed by the security fixes (`pqcert` tests, `vault`) were re-verified in December 2026.
+
 | Component | Check | Result |
 |---|---|---|
-| `pqcert` | `cargo test --release` | 2/2 pass |
+| `pqcert` | `cargo test --release --locked` | 4/4 pass |
 | `pqcert` | Spot runs of `bench` with D2 and M44 | All negative tests true |
-| `vault` | `setup_and_test.sh` | 17/17 tests per verifier; gas identical to `results/vault_*_v3.txt` |
+| `vault` | `setup_and_test.sh` (forge 1.5.1) | 22/22 tests per verifier; gas identical to `results/vault_*_v4.txt` |
 | `net` | `netexp.py 64 1` | All light clients accept |
 | `net` | `verify_bench.run(n=128)` | Accepts, with the verifier-state checks (`W`, `N`) enabled |
 | `hsbench` | Build | Builds against hash-sig `e66a485` |
