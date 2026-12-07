@@ -1,1 +1,1 @@
-{"W": 2893339043, "Wp": 964446347, "Ws": 2460255498, "N": 65536, "n_real": 1024, "k": 193, "distinct": 130, "signers": 872, "depth": 16, "cert_depth": 8, "wdepth": 20, "windex": 370085, "M": "3349983a24bc9fe87bb765714410fe61aa25cd7773d6b2e5b88da64d4b5d7405"}
+{"W": 2893339043, "Wp": 964446347, "Ws": 2460255498, "N": 65536, "n_real": 1024, "k": 193, "distinct": 130, "signers": 872, "depth": 16, "cert_depth": 8, "wdepth": 20, "windex": 370085, "M": "3349983a24bc9fe87bb765714410fe61aa25cd7773d6b2e5b88da64d4b5d7405", "bad_pos": 953}

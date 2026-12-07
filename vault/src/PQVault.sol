@@ -58,7 +58,16 @@ contract PQVault {
 
     event Deposit(bytes32 indexed beta, uint256 amount);
     event Proposed(uint256 indexed id, uint256 indexed e, bytes32 M);
+    event Challenged(uint256 indexed id, uint64 indexed j, address challenger, uint64 deadline);
+    event Answered(uint256 indexed id, uint64 indexed j, bool valid); // the committed record passed (valid) or failed Local / ML-DSA
+    event OpenAllRequested(uint256 indexed id, address requester, uint64 deadline);
+    event RecordsPosted(uint256 indexed id, uint32 nPosted, bool complete);
     event Rejected(uint256 indexed id, address to);
+    event Finalized(uint256 indexed id, uint64 indexed e, bytes32 M, bytes32 omega, bytes32 rAttNext, uint64 W, uint64 N);
+    event Stale(uint256 indexed id);
+    event ChallengeRefunded(uint256 indexed id, uint64 indexed j, address challenger);
+    event Withdrawn(bytes32 indexed leaf, uint256 indexed id, address to, uint256 amount);
+    event Claimed(address indexed to, uint256 amount);
 
     constructor(IMLDSA _mldsa, bytes32 _rAtt, uint64 _W, uint64 _N) {
         require(_W >= 3 && _N >= 1 && _N <= (uint64(1) << 32), "set");
@@ -95,6 +104,7 @@ contract PQVault {
         require(!spent[leaf], "spent");
         require(_climb(leaf, index, path) == props[id].omega, "bad proof");
         spent[leaf] = true; // effects before interaction
+        emit Withdrawn(leaf, id, recipient, amount);
         (bool ok,) = recipient.call{value: amount}("");
         require(ok, "transfer");
     }
@@ -104,6 +114,7 @@ contract PQVault {
         uint256 a = owed[msg.sender];
         require(a > 0, "nothing");
         owed[msg.sender] = 0; // zero before the call
+        emit Claimed(msg.sender, a);
         (bool ok,) = msg.sender.call{value: a}("");
         require(ok, "transfer");
     }
@@ -132,8 +143,10 @@ contract PQVault {
         Proposal storage c = props[id];
         require(c.status == 1 && block.timestamp < challengeDeadline(id) && j < c.k, "closed");
         require(msg.value == BOND_C && chals[id][j].state == 0, "bond/dup");
-        chals[id][j] = Challenge(msg.sender, uint64(block.timestamp) + D_RESP, 1);
+        uint64 dl = uint64(block.timestamp) + D_RESP;
+        chals[id][j] = Challenge(msg.sender, dl, 1);
         c.open++;
+        emit Challenged(id, j, msg.sender, dl);
     }
 
     /// Open-all: demand that every committed record be posted (as calldata) within D_OPEN. No bond; once per proposal.
@@ -141,6 +154,7 @@ contract PQVault {
         Proposal storage c = props[id];
         require(c.status == 1 && block.timestamp < challengeDeadline(id) && !c.allUsed, "closed");
         c.allUsed = true; c.allPending = true; c.openDeadline = uint64(block.timestamp) + D_OPEN; c.allChallenger = msg.sender;
+        emit OpenAllRequested(id, msg.sender, c.openDeadline);
     }
 
     /// Anyone posts committed records; only membership in C_cert is checked (Local is not evaluated here).
@@ -157,6 +171,7 @@ contract PQVault {
             posted[id][j >> 8] = word | bit; n++;
         }
         c.nPosted = uint32(n);
+        emit RecordsPosted(id, uint32(n), n == c.k);
         if (n == c.k) { c.allPending = false; c.postedAt = uint64(block.timestamp); }
     }
 
@@ -174,15 +189,18 @@ contract PQVault {
         // (1) not the committed record => revert (a bad answer never rejects)
         require(_committed(c, r), "not committed");
         // (2) the committed record itself fails Local => reject
-        if (!_localCore(c, r, true)) { ch.state = 3; _reject(id, ch.challenger, BOND_R + BOND_C); return; }
+        if (!_localCore(c, r, true)) {
+            ch.state = 3; emit Answered(id, r.j, false); _reject(id, ch.challenger, BOND_R + BOND_C); return;
+        }
         // (3) wrong key pointer supplied by the caller => revert
         require(pkAddr.codehash == r.pkHash, "pk");
         // (4) ML-DSA verification of the committed signature on the recomputed M
         if (!mldsa.verify(abi.encodePacked(pkAddr), abi.encodePacked(c.M), r.sig, "")) {
-            ch.state = 3; _reject(id, ch.challenger, BOND_R + BOND_C); return;
+            ch.state = 3; emit Answered(id, r.j, false); _reject(id, ch.challenger, BOND_R + BOND_C); return;
         }
         ch.state = 2; c.open--;
         owed[c.relayer] += BOND_C; // frivolous challenge: bond goes to the relayer
+        emit Answered(id, r.j, true);
     }
 
     /// Anyone may reject a checkpoint whose challenge was not answered in time.
@@ -199,6 +217,7 @@ contract PQVault {
         require(props[id].status == 3 && ch.state == 1, "no refund");
         ch.state = 4;
         owed[ch.challenger] += BOND_C;
+        emit ChallengeRefunded(id, j, ch.challenger);
     }
 
     function finalize(uint256 id) external {
@@ -208,7 +227,8 @@ contract PQVault {
         if (c.e == lastFinal + 1) {
             c.status = 2; lastFinal = c.e; lastM = c.M; rAtt = c.rAttNext;
             _setSet(c.Wnext, c.Nnext);
-        } else c.status = 4; // another proposal for this epoch was finalized first
+            emit Finalized(id, c.e, c.M, c.omega, c.rAttNext, c.Wnext, c.Nnext);
+        } else { c.status = 4; emit Stale(id); } // another proposal for this epoch was finalized first
         owed[c.relayer] += BOND_R;
     }
 

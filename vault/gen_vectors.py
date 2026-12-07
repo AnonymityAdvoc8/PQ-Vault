@@ -1,4 +1,4 @@
-"""Generate a real ML-DSA-44 compact certificate for the PQVault Foundry tests.
+"""Generate a real ML-DSA-44 compact certificate for the PQVault Foundry tests, plus two negative records.
 Keys/signatures: ZKNOX dilithium_py (FIPS 204, NIST mode). Hashing: Keccak-256, matching PQVault.sol."""
 import sys, os, math, random, json
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'pythonref'))
@@ -121,12 +121,54 @@ def main(n_real=64, depth=16, seed=11, vault_addr=VAULT_ADDR, chain_id=CHAIN_ID)
     records = []
     for j, p in recs:
         records.append((j, p, codehash[p], ws[p], sigs[p], L[p], st.path(p), att.path(p), ct.path(j)))
+
+    # Negative vectors for the tests: coin 0 is committed to a record of the heaviest signer that fails exactly one
+    # on-chain check. The coins depend on the tree roots, so the changed leaf is varied until coin 0 lands in that interval.
+    def root_with(tree, changes):  # root of `tree` with some leaves replaced: {position: leaf}
+        cur = dict(changes)
+        for lvl in tree.levels[:-1]:
+            nxt = {}
+            for i, h in cur.items():
+                s = cur[i ^ 1] if i ^ 1 in cur else lvl[i ^ 1]
+                nxt[i >> 1] = K(b'\x01', h, s) if i % 2 == 0 else K(b'\x01', s, h)
+            cur = nxt
+        return cur[0]
+    coin = lambda j, r_sig, r_att: int.from_bytes(K(b'CCOK-COIN-v2', u64(j), r_sig, r_att, u64(Ws), u64(Wp), u64(N), M)[:16], 'big') % Ws
+    # C_cert leaf of a record with explicit (pkHash, sig); the paths are the honest siblings, which a changed leaf at `pos` leaves untouched
+    leaf_of = lambda j, pos, pk_hash, sig: K(encode(['uint64', 'uint32', 'bytes32', 'uint64', 'bytes32', 'uint64', 'bytes32', 'bytes32'],
+        [j, pos, pk_hash, ws[pos], K(sig), L[pos], K(b''.join(st.path(pos))), K(b''.join(att.path(pos)))]))
+    p_bad = max(idx, key=lambda i: ws[i])  # heaviest signer: the fewest trials until coin 0 lands in that interval
+    # (1) passes every check except ML-DSA: under rSigBad the signature-tree leaf of p_bad holds that signer's signature with
+    # one byte of its challenge changed
+    sig_bad = r_sig_bad = None
+    for b in range(32):
+        for m in (1, 2, 4, 8, 16, 32, 64, 128):
+            s_ = sigs[p_bad][:b] + bytes([sigs[p_bad][b] ^ m]) + sigs[p_bad][b + 1:]
+            r_ = root_with(st, {p_bad: K(b'\x00', b'\x01', s_, u64(L[p_bad]))})
+            if L[p_bad] <= coin(0, r_, rAtt) < L[p_bad] + ws[p_bad]: sig_bad, r_sig_bad = s_, r_; break
+        if sig_bad is not None: break
+    assert sig_bad is not None, 'no signature variant makes coin 0 land on the heaviest signer'
+    bad_record = (0, p_bad, codehash[p_bad], ws[p_bad], sig_bad, L[p_bad], st.path(p_bad), att.path(p_bad), ct.path(0))
+    c_cert_bad = root_with(ct, {0: leaf_of(0, p_bad, codehash[p_bad], sig_bad)})
+    # (2) passes every check except the key pointer: under rAttBad the attestor-tree leaf of p_bad names the code hash
+    # of a contract that holds `garbage` instead of an expanded key (a SSTORE2 pointer is 0x00 followed by the data).
+    # Checked against a vault deployed with rAttBad (PQVaultBadKeyTest).
+    garbage = None
+    for s in range(10000):
+        garbage = b'not a key' + s.to_bytes(2, 'big')
+        r_att_bad = root_with(att, {p_bad: K(b'\x00', K(b'\x00', garbage), u64(ws[p_bad]))})
+        if L[p_bad] <= coin(0, rSig, r_att_bad) < L[p_bad] + ws[p_bad]: break
+    else: raise AssertionError('no garbage variant makes coin 0 land on the heaviest signer')
+    bad_key_record = (0, p_bad, K(b'\x00', garbage), ws[p_bad], sigs[p_bad], L[p_bad], st.path(p_bad), att.path(p_bad), ct.path(0))
+    c_cert_bad_key = root_with(ct, {0: leaf_of(0, p_bad, K(b'\x00', garbage), sigs[p_bad])})
+
+    RT = '(uint64,uint32,bytes32,uint64,bytes,uint64,bytes32[],bytes32[],bytes32[])'
     out = encode(
-        ['(uint64,uint64,uint64,bytes32,bytes32,bytes32,uint64,uint64,bytes32,uint32[],bytes[],(uint64,uint32,bytes32,uint64,bytes,uint64,bytes32[],bytes32[],bytes32[])[],bytes32,address,uint256,uint64,uint256,bytes32[],address,uint256,bytes32,bytes32,bytes32,bytes32,uint64,uint64)'],
+        ['(uint64,uint64,uint64,bytes32,bytes32,bytes32,uint64,uint64,bytes32,uint32[],bytes[],' + RT + '[],bytes32,address,uint256,uint64,uint256,bytes32[],address,uint256,bytes32,bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32,' + RT + ',bytes32,bytes32,' + RT + ',bytes)'],
         [(W, Wp, N, M, rAtt, rSig, Ws, k, cCert, distinct, [pkdata[p] for p in distinct], records, omega, '0x' + recipient.hex(), amount, nonce, windex, wpath,
-          '0x' + vault_addr.hex(), chain_id, hBlock, stateRoot, rAttNext, bindRoot, Wnext, Nnext)])
+          '0x' + vault_addr.hex(), chain_id, hBlock, stateRoot, rAttNext, bindRoot, Wnext, Nnext, r_sig_bad, c_cert_bad, bad_record, r_att_bad, c_cert_bad_key, bad_key_record, garbage)])
     open(os.path.join(os.path.dirname(__file__), 'vectors.bin'), 'wb').write(out)
-    meta = dict(W=W, Wp=Wp, Ws=Ws, N=N, n_real=n_real, k=k, distinct=len(distinct), signers=sum(signer), depth=depth, cert_depth=ct_depth, wdepth=wd, windex=windex, M=M.hex())
+    meta = dict(W=W, Wp=Wp, Ws=Ws, N=N, n_real=n_real, k=k, distinct=len(distinct), signers=sum(signer), depth=depth, cert_depth=ct_depth, wdepth=wd, windex=windex, M=M.hex(), bad_pos=p_bad)
     json.dump(meta, open(os.path.join(os.path.dirname(__file__), 'vectors_meta.json'), 'w')); print(meta)
 
 if __name__ == '__main__':

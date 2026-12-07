@@ -6,17 +6,23 @@ import {SSTORE2} from "sstore2/SSTORE2.sol";
 import {ZKNOX_dilithium} from "../src/ZKNOX_dilithium.sol";
 import {PQVault, IMLDSA} from "../src/PQVault.sol";
 
-contract PQVaultTest is Test {
+// Shared deployment: PQVaultTest uses the attestor tree of the vector, PQVaultBadKeyTest one with a malformed key.
+abstract contract PQVaultBase is Test {
     struct V {
         uint64 W; uint64 Wp; uint64 N; bytes32 M; bytes32 rAtt; bytes32 rSig; uint64 Ws; uint64 k; bytes32 cCert;
         uint32[] distinct; bytes[] pkdata; PQVault.Record[] records; bytes32 omega; address recipient; uint256 amount; uint64 nonce;
         uint256 windex; bytes32[] wpath; address vaultAddr; uint256 chainId;
         bytes32 hBlock; bytes32 stateRoot; bytes32 rAttNext; bytes32 bindRoot; uint64 Wnext; uint64 Nnext;
+        // negative vectors: coin 0 committed to a record that fails only the ML-DSA check, and to a record whose
+        // attestor leaf names a contract that is not an expanded key (for a vault deployed with rAttBad)
+        bytes32 rSigBad; bytes32 cCertBad; PQVault.Record badRecord;
+        bytes32 rAttBad; bytes32 cCertBadKey; PQVault.Record badKeyRecord; bytes garbage;
     }
 
     ZKNOX_dilithium mldsa;
     PQVault vault;
     V v;
+    PQVault.Record[] neg;                            // neg[0] = bad signature, neg[1] = malformed key (see V)
     mapping(uint32 => address) pkAddr;
     address constant THIRD = address(0xBEEF);
 
@@ -35,20 +41,22 @@ contract PQVaultTest is Test {
         console.log(string.concat("GAS ", name, " exec/calldataBytes/txTotal:"), exec, cd.length, _txTotal(cd, exec));
     }
 
-    function setUp() public {
-        bytes memory raw = vm.readFileBinary("vault/vectors.bin");
-        V memory d = abi.decode(raw, (V));
+    function _vectors() internal view returns (V memory) { return abi.decode(vm.readFileBinary("vault/vectors.bin"), (V)); }
+
+    function _setUp(V memory d, bytes32 attRoot) internal {
         v.W = d.W; v.Wp = d.Wp; v.N = d.N; v.M = d.M; v.rAtt = d.rAtt; v.rSig = d.rSig; v.Ws = d.Ws; v.k = d.k; v.cCert = d.cCert;
         v.omega = d.omega; v.recipient = d.recipient; v.amount = d.amount; v.nonce = d.nonce; v.windex = d.windex;
         v.vaultAddr = d.vaultAddr; v.chainId = d.chainId;
         v.hBlock = d.hBlock; v.stateRoot = d.stateRoot; v.rAttNext = d.rAttNext; v.bindRoot = d.bindRoot; v.Wnext = d.Wnext; v.Nnext = d.Nnext;
+        v.rSigBad = d.rSigBad; v.cCertBad = d.cCertBad; v.rAttBad = d.rAttBad; v.cCertBadKey = d.cCertBadKey; v.garbage = d.garbage;
         for (uint256 i = 0; i < d.wpath.length; i++) v.wpath.push(d.wpath[i]);
         for (uint256 i = 0; i < d.records.length; i++) v.records.push(d.records[i]);
+        neg.push(d.badRecord); neg.push(d.badKeyRecord);
         for (uint256 i = 0; i < d.distinct.length; i++) { v.distinct.push(d.distinct[i]); pkAddr[d.distinct[i]] = SSTORE2.write(d.pkdata[i]); }
         mldsa = new ZKNOX_dilithium();
         // fixed address so that withdrawal leaves (which bind address(this) and chainid) match the generated tree
         vm.chainId(d.chainId);
-        deployCodeTo("PQVault.sol:PQVault", abi.encode(IMLDSA(address(mldsa)), d.rAtt, d.W, d.N), d.vaultAddr);
+        deployCodeTo("PQVault.sol:PQVault", abi.encode(IMLDSA(address(mldsa)), attRoot, d.W, d.N), d.vaultAddr);
         vault = PQVault(d.vaultAddr);
         vm.deal(address(this), 100 ether);
         vm.deal(THIRD, 10 ether);
@@ -61,22 +69,43 @@ contract PQVaultTest is Test {
         return PQVault.Header(1, v.hBlock, v.stateRoot, v.omega, v.rAttNext, v.bindRoot, v.Wnext, v.Nnext);
     }
 
-    function _propose() internal returns (uint256 id) { id = _propose(_hdr(), v.cCert, true); }
-    function _propose(bytes32 cCert, bool rep) internal returns (uint256 id) { id = _propose(_hdr(), cCert, rep); }
+    function _propose() internal returns (uint256 id) { id = _propose(_hdr(), v.rSig, v.cCert, true); }
+    function _propose(bytes32 cCert, bool rep) internal returns (uint256 id) { id = _propose(_hdr(), v.rSig, cCert, rep); }
+    function _propose(PQVault.Header memory h, bytes32 cCert, bool rep) internal returns (uint256 id) { id = _propose(h, v.rSig, cCert, rep); }
 
-    function _propose(PQVault.Header memory h, bytes32 cCert, bool rep) internal returns (uint256 id) {
-        bytes memory cd = abi.encodeCall(PQVault.propose, (h, v.rSig, v.Ws, v.k, cCert));
+    function _propose(PQVault.Header memory h, bytes32 rSig, bytes32 cCert, bool rep) internal returns (uint256 id) {
+        bytes memory cd = abi.encodeCall(PQVault.propose, (h, rSig, v.Ws, v.k, cCert));
         uint256 g = gasleft();
-        id = vault.propose{value: 1 ether}(h, v.rSig, v.Ws, v.k, cCert);
+        id = vault.propose{value: 1 ether}(h, rSig, v.Ws, v.k, cCert);
         if (rep) _report("propose", cd, g - gasleft());
     }
 
     function _rec(uint64 j) internal view returns (PQVault.Record memory) { return v.records[j]; }
 
+    // C_cert of the vector with the record of index r.j replaced by r (leaf as in PQVault._committed)
+    function _certWith(PQVault.Record memory r) internal pure returns (bytes32 node) {
+        node = keccak256(abi.encode(r.j, r.pos, r.pkHash, r.w, keccak256(r.sig), r.L,
+            keccak256(abi.encodePacked(r.sigPath)), keccak256(abi.encodePacked(r.attPath))));
+        uint256 idx = r.j;
+        for (uint256 i = 0; i < r.certPath.length; i++) {
+            node = (idx & 1) == 0 ? keccak256(abi.encodePacked(bytes1(0x01), node, r.certPath[i]))
+                                  : keccak256(abi.encodePacked(bytes1(0x01), r.certPath[i], node));
+            idx >>= 1;
+        }
+    }
+}
+
+contract PQVaultTest is PQVaultBase {
+    function setUp() public { V memory d = _vectors(); _setUp(d, d.rAtt); }
+
     function testKeyRegistrationCost() public {
-        V memory d = abi.decode(vm.readFileBinary("vault/vectors.bin"), (V));
+        V memory d = _vectors();
         uint256 g = gasleft(); SSTORE2.write(d.pkdata[0]); uint256 used = g - gasleft();
         console.log("GAS register expanded ML-DSA-44 key (SSTORE2) exec/bytes:", used, d.pkdata[0].length);
+        // the line above is measured after decoding the whole vector file into memory, so it includes the memory
+        // expansion of the test itself; the same call in a fresh frame does not
+        (, uint256 clean) = new KeyRegistrar().write(d.pkdata[0]);
+        console.log("GAS register expanded ML-DSA-44 key (SSTORE2), fresh call frame exec/bytes:", clean, d.pkdata[0].length);
     }
 
     function testHappyPathAndWithdraw() public {
@@ -184,15 +213,7 @@ contract PQVaultTest is Test {
         uint64 j = 11;
         PQVault.Record memory r = _rec(j);
         r.L = r.L + 1; // interval no longer matches R_sig
-        bytes32 node = keccak256(abi.encode(r.j, r.pos, r.pkHash, r.w, keccak256(r.sig), r.L,
-            keccak256(abi.encodePacked(r.sigPath)), keccak256(abi.encodePacked(r.attPath))));
-        uint256 idx = j;
-        for (uint256 i = 0; i < r.certPath.length; i++) {
-            node = (idx & 1) == 0 ? keccak256(abi.encodePacked(bytes1(0x01), node, r.certPath[i]))
-                                  : keccak256(abi.encodePacked(bytes1(0x01), r.certPath[i], node));
-            idx >>= 1;
-        }
-        uint256 id = _propose(node, false);
+        uint256 id = _propose(_certWith(r), false);
         vm.prank(THIRD); vault.challenge{value: 0.1 ether}(id, j);
         vault.respond(id, r, pkAddr[r.pos]);
         assertEq(vault.status(id), 3);
@@ -201,6 +222,28 @@ contract PQVaultTest is Test {
         vm.prank(THIRD); vault.claim();
         assertEq(THIRD.balance, b + 1.1 ether); assertEq(vault.owed(THIRD), 0);
         vm.prank(THIRD); vm.expectRevert(bytes("nothing")); vault.claim();
+    }
+
+    // a committed record that passes every other check but whose signature does not verify: only step (4) rejects
+    function testCommittedBadSignatureRejects() public {
+        PQVault.Record memory r = neg[0]; uint32 p = r.pos;
+        bytes memory vcd = abi.encodeCall(IMLDSA.verify, (abi.encodePacked(pkAddr[p]), abi.encodePacked(v.M), r.sig, ""));
+        vm.mockCall(address(mldsa), vcd, abi.encode(true)); // a verifier that accepts anything: steps (1)-(3) all pass
+        uint256 id = _propose(_hdr(), v.rSigBad, v.cCertBad, false);
+        vault.challenge{value: 0.1 ether}(id, 0);
+        vault.respond(id, r, pkAddr[p]);
+        assertEq(vault.status(id), 1);
+        (,, uint8 st) = vault.chals(id, 0); assertEq(st, 2);
+        vm.clearMockedCalls();
+        // the real verifier rejects the same answer
+        id = _propose(_hdr(), v.rSigBad, v.cCertBad, false);
+        vm.expectEmit(address(vault)); emit PQVault.Challenged(id, 0, address(this), uint64(vm.getBlockTimestamp()) + 1 days);
+        vault.challenge{value: 0.1 ether}(id, 0);
+        vm.expectEmit(address(vault)); emit PQVault.Answered(id, 0, false);
+        vm.expectEmit(address(vault)); emit PQVault.Rejected(id, address(this));
+        vault.respond(id, r, pkAddr[p]);
+        assertEq(vault.status(id), 3);
+        assertEq(vault.owed(address(this)), 1.2 ether);
     }
 
     // (c) finalize is blocked while a challenge is open and goes through once it is answered
@@ -377,8 +420,111 @@ contract PQVaultTest is Test {
         console.log("distinct reveals / coins:", v.distinct.length, rs.length);
     }
 
+    // every state change is observable off chain
+    function testEvents() public {
+        vm.expectEmit(address(vault)); emit PQVault.Deposit(bytes32(uint256(42)), 1 ether);
+        vault.deposit{value: 1 ether}(bytes32(uint256(42)));
+        vm.expectEmit(address(vault)); emit PQVault.Proposed(1, 1, v.M);
+        uint256 id = _propose();
+        uint64 j = 3; PQVault.Record memory r = _rec(j);
+        vm.expectEmit(address(vault)); emit PQVault.Challenged(id, j, address(this), uint64(vm.getBlockTimestamp()) + 1 days);
+        vault.challenge{value: 0.1 ether}(id, j);
+        vm.expectEmit(address(vault)); emit PQVault.Answered(id, j, true);
+        vault.respond(id, r, pkAddr[r.pos]);
+        vm.prank(THIRD);
+        vm.expectEmit(address(vault)); emit PQVault.OpenAllRequested(id, THIRD, uint64(vm.getBlockTimestamp()) + 1 days);
+        vault.challengeAll(id);
+        uint256 k = v.records.length;
+        PQVault.Record[] memory batch = new PQVault.Record[](10);
+        for (uint256 t = 0; t < 10; t++) batch[t] = v.records[t];
+        vm.expectEmit(address(vault)); emit PQVault.RecordsPosted(id, 10, false);
+        vault.postRecords(id, batch);
+        PQVault.Record[] memory rest = new PQVault.Record[](k - 10);
+        for (uint256 t = 10; t < k; t++) rest[t - 10] = v.records[t];
+        vm.expectEmit(address(vault)); emit PQVault.RecordsPosted(id, uint32(k), true);
+        vault.postRecords(id, rest);
+        uint256 id2 = _propose(v.cCert, false);     // competing proposal for the same epoch
+        vm.warp(vault.challengeDeadline(id));
+        vm.expectEmit(address(vault)); emit PQVault.Finalized(id, 1, v.M, v.omega, v.rAttNext, v.Wnext, v.Nnext);
+        vault.finalize(id);
+        vm.expectEmit(address(vault)); emit PQVault.Stale(id2);
+        vault.finalize(id2);
+        vm.expectEmit(address(vault)); emit PQVault.Claimed(address(this), 2.1 ether); // two bonds and one answered challenge
+        vault.claim();
+        bytes32[] memory wp = v.wpath;
+        bytes32 leaf = keccak256(abi.encodePacked(bytes1(0x00), address(vault), block.chainid, v.recipient, v.amount, v.nonce));
+        vm.expectEmit(address(vault)); emit PQVault.Withdrawn(leaf, id, v.recipient, v.amount);
+        vault.withdraw(id, payable(v.recipient), v.amount, v.nonce, v.windex, wp);
+    }
+
+    // log2fp rounds down only: k on chain is never below k computed with 127 fractional bits (and at most one above)
+    function testLog2NeverUnderCountsFuzz(uint64 wp, uint64 x) public view {
+        wp |= 1;
+        uint256 ws = uint256(wp) + uint256(x) % (3 * uint256(wp)) + (uint256(wp) + 9) / 10; // Ws/Wp in [1.1, 4.1)
+        vm.assume(ws < 1 << 64);
+        uint256 l = vault.log2fp((ws << 64) / wp);
+        uint256 x127 = (ws << 127) / wp; uint256 z = x127 >> 127; uint256 n = 0;
+        while (z > 1) { z >>= 1; n++; }
+        uint256 y = x127 >> n; uint256 l127 = n << 127;
+        for (uint256 i = 0; i < 127; i++) { y = y * y >> 127; if (y >= 2 << 127) { y >>= 1; l127 |= uint256(1) << (126 - i); } }
+        uint256 target = vault.TARGET_FP();
+        uint256 k = (target + l - 1) / l; uint256 k127 = ((target << 63) + l127 - 1) / l127;
+        assertGe(k, k127); assertLe(k, k127 + 1);
+    }
+
     function testLog2() public view {
         uint256 g = gasleft(); uint256 r = vault.log2fp((uint256(3) << 64)); uint256 used = g - gasleft();
         console.log("log2(3) * 1e6 and gas:", (r * 1e6) >> 64, used);
+    }
+
+    // a challenge that is still open when the proposal is rejected on another index gets its bond back, once
+    function testRefundChallenge() public {
+        PQVault.Record memory bad = _rec(11); bad.L = bad.L + 1;
+        uint256 id = _propose(_certWith(bad), false);
+        vm.prank(THIRD); vault.challenge{value: 0.1 ether}(id, 5);
+        vault.challenge{value: 0.1 ether}(id, 11);
+        vm.prank(THIRD); vm.expectRevert(bytes("no refund")); vault.refundChallenge(id, 5); // nothing to refund yet
+        vault.respond(id, bad, pkAddr[bad.pos]);     // rejects the proposal
+        vm.expectRevert(bytes("no refund")); vault.refundChallenge(id, 11); // answered index: paid with the rejection
+        assertEq(vault.owed(THIRD), 0);
+        vm.expectEmit(address(vault)); emit PQVault.ChallengeRefunded(id, 5, THIRD);
+        vault.refundChallenge(id, 5);                // anyone may ask; the bond goes to the challenger
+        assertEq(vault.owed(THIRD), 0.1 ether);
+        (,, uint8 st) = vault.chals(id, 5); assertEq(st, 4);
+        vm.prank(THIRD); vm.expectRevert(bytes("no refund")); vault.refundChallenge(id, 5);
+        assertEq(vault.owed(address(this)) + vault.owed(THIRD), 1.2 ether); // BOND_R and two BOND_C, all accounted for
+        assertEq(address(vault).balance, 11.2 ether);
+    }
+}
+
+// A vault whose attestor tree names a contract that is not an expanded ML-DSA key. M binds the vault address, so this
+// needs its own deployment; the honest key pointers are not used here.
+contract PQVaultBadKeyTest is PQVaultBase {
+    function setUp() public { V memory d = _vectors(); _setUp(d, d.rAttBad); }
+
+    // the committed record passes Local and names the malformed contract, so respond reaches the verifier: whether the
+    // verifier reverts (challenge stays open, the deadline rejects) or returns false (rejected at once), the checkpoint fails
+    function testMalformedKeyContractFailsClosed() public {
+        uint256 id = _propose(_hdr(), v.rSig, v.cCertBadKey, false);
+        uint64 j = 0; PQVault.Record memory r = neg[1];
+        vm.prank(THIRD); vault.challenge{value: 0.1 ether}(id, j);
+        address g = SSTORE2.write(v.garbage);
+        assertEq(g.codehash, r.pkHash);
+        try vault.respond(id, r, g) {
+            assertEq(vault.status(id), 3);
+        } catch {
+            assertEq(vault.status(id), 1);
+            (,, uint8 st) = vault.chals(id, j); assertEq(st, 1);
+            vm.warp(vm.getBlockTimestamp() + 1 days + 1);
+            vault.timeout(id, j);
+            assertEq(vault.status(id), 3);
+        }
+        assertEq(vault.owed(THIRD), 1.1 ether);
+    }
+}
+
+contract KeyRegistrar {
+    function write(bytes memory data) external returns (address pointer, uint256 used) {
+        uint256 g = gasleft(); pointer = SSTORE2.write(data); used = g - gasleft();
     }
 }

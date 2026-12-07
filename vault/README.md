@@ -1,23 +1,41 @@
 # PQVault Solidity prototype (gas measurements, Table 8 of the paper)
 
-Research prototype, not audited. Built on top of ZKNOX ETHDILITHIUM (https://github.com/ZKNoxHQ/ETHDILITHIUM).
+Research prototype, not audited. Built on top of ZKNOX ETHDILITHIUM (https://github.com/ZKNoxHQ/ETHDILITHIUM), which describes itself as experimental and unaudited.
 
 ## Reproducing the measurements
 
-Automated: `./setup_and_test.sh` performs the steps below at the measured ZKNOX commits and checks that the gas lines equal `results/vault_*_v3.txt`.
+Automated: `./setup_and_test.sh` performs the steps below at the measured ZKNOX commits with Foundry 1.5.1 and checks the test names and gas lines against `results/vault_*_v4.txt`.
 
 Manual steps:
 
 1. Clone ETHDILITHIUM (main branch for the NIST verifier; branch `exp/packed-verifier` for the packed verifier), then `git submodule update --init`.
 2. Copy `src/PQVault.sol` into its `src/`, and `test/PQVault_nist.t.sol` (main) or `test/PQVault_packed.t.sol` (packed) into its `test/`. Copy `gen_vectors.py` into a new `vault/` folder.
 3. Add `fs_permissions = [{ access = "read", path = "./vault" }]` to `foundry.toml`. The packed branch also needs read access to `./test`.
-4. Set up the ZKNOX python signer: `cd pythonref && python3 -m venv myenv && myenv/bin/pip install -r requirements.txt` (plus `eth_abi pycryptodome` if missing).
-5. Generate a real certificate: `pythonref/myenv/bin/python vault/gen_vectors.py 1024` (1024 attestors, 2^16-leaf tree, about 45 s).
+4. Set up the reference signer (Python 3.11 or newer): `python3 -m venv pythonref/myenv && pythonref/myenv/bin/pip install -r requirements-signer.txt`. That file lists the packages of ZKNOX's `requirements.txt` with exact versions, together with their dependencies (ZKNOX's own file pins only `pycryptodome` and follows the `main` branch of `polyntt`).
+5. Generate a real certificate: `pythonref/myenv/bin/python vault/gen_vectors.py 1024` (1024 attestors, 2^16-leaf tree, about 20 s). It also commits two negative records for the tests: one whose signature does not verify, and one whose attestor leaf names a contract that is not an expanded key.
    The withdrawal leaves bind the vault address and chain id; the tests deploy PQVault at the fixed address
    `0x00000000000000000000000000000000000Fa017` (`deployCodeTo`) on chain id 31337, matching `gen_vectors.py`.
 6. Run `forge test --match-path test/PQVault*.t.sol -vv --gas-limit 300000000000` (solc 0.8.30). The lines starting with `GAS` give exec gas, calldata bytes, and the transaction total under EIP-7623; the `OPENALL` lines give the totals for posting all k records under a 128 KB per-transaction calldata limit.
 
-The `results/` folder contains the raw outputs used in the paper (`vault_*_v3.txt` for the current contract; `previous/` holds earlier versions: `v2` = dispute state machine without header binding, unversioned = first prototype).
+Each test file holds two test contracts. `PQVaultTest` deploys the vault on the attestor tree of the vector. `PQVaultBadKeyTest` deploys it on a tree in which one attestor leaf names a contract that is not an expanded key: the verifier reverts or returns `false` for that key, so answering the committed record either rejects the checkpoint or leaves the challenge open until its deadline rejects it.
+
+In `testKeyRegistrationCost`, the first `GAS` line is measured after decoding the whole vector file into memory and therefore includes the memory expansion of the test itself. The line marked `fresh call frame` measures the same call in a new call frame, which does not.
+
+The `results/` folder contains the raw outputs used in the paper: `vault_*_v4.txt` for the current contract, and `previous/` for earlier versions (`v3` = the same contract without events, the version measured in the paper; `v2` = dispute state machine without header binding; unversioned = first prototype). The events change the execution gas as follows (`propose` moves only because the bytecode layout changed):
+
+| Operation | v3 | v4 |
+|---|---|---|
+| `challenge` | 31,927 / 32,590 | 34,044 / 34,670 |
+| `respond` | 8,124,131 / 1,250,352 | 8,126,117 / 1,252,191 |
+| `challengeAll` | 2,630 / 3,061 | 4,356 / 4,897 |
+| `postRecords`, 31 records | 260,908 / 317,318 | 262,749 / 318,850 |
+| `finalize` | 68,477 / 67,320 | 71,977 / 70,763 |
+| `claim` | 8,225 / 8,343 | 9,679 / 9,756 |
+| `withdraw` | 68,233 / 70,175 | 70,346 / 72,263 |
+| `propose` | 303,912 / 300,737 | 303,815 / 300,737 |
+| `verifyDirect` | 1,065,556,644 / 166,624,289 | unchanged |
+
+(NIST verifier / packed verifier.) `deposit` is unchanged as well.
 
 ## Contract API
 
@@ -47,3 +65,7 @@ Proposals carry ids; several proposals for the same epoch may be pending, and a 
 | `verifyDirect(id, records[], pkAddrs[])` | view | non-optimistic check of all k records (ordered by j), for comparison |
 
 `status(id)`: 1 pending, 2 finalized, 3 rejected, 4 stale (bond refunded).
+
+`log2fp` rounds down only (32 fractional bits), so the `k` checked by `propose` is never below the exact `ceil(260 / log2(Ws/Wp))`; for rare weight pairs it is one above. `testLog2NeverUnderCountsFuzz` checks this against a 127-bit reference.
+
+Events cover every state change: `Deposit`, `Proposed(id, e, M)`, `Challenged(id, j, challenger, deadline)`, `Answered(id, j, valid)` (the committed record passed `Local` and ML-DSA, or did not), `OpenAllRequested(id, requester, deadline)`, `RecordsPosted(id, nPosted, complete)`, `Rejected(id, to)`, `ChallengeRefunded(id, j, challenger)`, `Finalized(id, e, M, omega, rAttNext, W, N)`, `Stale(id)`, `Claimed(to, amount)` and `Withdrawn(leaf, id, to, amount)`. A rejection by `respond` emits `Answered(..., false)` before `Rejected`; `timeout` and `timeoutAll` emit only `Rejected`.
