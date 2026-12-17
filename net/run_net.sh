@@ -4,5 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT="${OUT:-net_results_local.jsonl}"; : > "$OUT"
-for n in 128 512 1024 2048; do timeout 1500 python3 netexp.py "$n" 5 >> "$OUT"; done
+# a size that fails or runs into the timeout does not stop the larger ones
+for n in 128 512 1024 2048; do timeout 1500 python3 netexp.py "$n" 5 >> "$OUT" || echo "N=$n: exit $?, no result" >&2; done
 echo DONE

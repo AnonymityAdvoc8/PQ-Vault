@@ -123,7 +123,8 @@ contract MockERC1155 {
     }
 }
 
-/// Malicious ETH recipient that tries to reenter PQVaultV2.withdrawAsset on receive().
+/// Malicious ETH recipient that tries to reenter PQVaultV2.withdrawAsset on receive(), with a second leaf that is
+/// valid and unspent: only the reentrancy lock stops it.
 contract ReentrantRecipient {
     PQVaultV2 public vault;
     uint256 public propId;
@@ -133,15 +134,18 @@ contract ReentrantRecipient {
 
     constructor(PQVaultV2 _vault) { vault = _vault; }
 
-    function arm(uint256 _id, bytes32[] memory _path) external {
+    uint64 public nonce;
+
+    function arm(uint256 _id, bytes32[] memory _path, uint64 _nonce) external {
         propId = _id;
         path = _path;
+        nonce = _nonce;
     }
 
     receive() external payable {
         if (!attempted) {
             attempted = true;
-            try vault.withdrawAsset(propId, 0, address(0), 0, payable(address(this)), 1 ether, 9, 0, path) {
+            try vault.withdrawAsset(propId, 0, address(0), 0, payable(address(this)), 1 ether, nonce, 0, path) {
                 reenterSucceeded = true;
             } catch {}
         }
@@ -332,12 +336,19 @@ contract PQVaultV2Test is Test {
         bytes32 leaf = vault.assetLeaf(vault.ASSET_ETH(), address(0), 0, address(attacker), 1 ether, 9);
         (bytes32 omega, bytes32[] memory path) = _rootFromSingleLeaf(leaf, vault.WDEPTH());
         uint256 id = _finalizeWithOmega(omega);
-        attacker.arm(id, path);
+        // a second payout to the attacker under another checkpoint: withdrawable, but not from inside the first one
+        bytes32 leaf2 = vault.assetLeaf(vault.ASSET_ETH(), address(0), 0, address(attacker), 1 ether, 10);
+        (bytes32 omega2, bytes32[] memory path2) = _rootFromSingleLeaf(leaf2, vault.WDEPTH());
+        uint256 id2 = _finalizeWithOmega(omega2);
+        attacker.arm(id2, path2, 10);
 
         vault.withdrawAsset(id, vault.ASSET_ETH(), address(0), 0, payable(address(attacker)), 1 ether, 9, 0, path);
         assertTrue(attacker.attempted());
         assertFalse(attacker.reenterSucceeded());
         assertEq(address(attacker).balance, 1 ether);
+        assertFalse(vault.spent(leaf2));
+        vault.withdrawAsset(id2, vault.ASSET_ETH(), address(0), 0, payable(address(attacker)), 1 ether, 10, 0, path2);
+        assertEq(address(attacker).balance, 2 ether);
     }
 
     function testWithdrawValidationEdgeCases() public {
