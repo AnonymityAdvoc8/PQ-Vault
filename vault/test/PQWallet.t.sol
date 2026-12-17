@@ -84,6 +84,13 @@ contract WalletMockERC1155 {
 }
 
 /// Malicious target that attempts to reenter PQWallet.execute during a call.
+/// A contract the owner is tricked into calling: during the call it tries to take over recovery.
+contract RecoveryHijacker {
+    function attack(PQWallet wallet) external {
+        wallet.setGuardian(address(this), 2 days);
+    }
+}
+
 contract ReentrantTarget {
     PQWallet public wallet;
     bool public attempted;
@@ -359,6 +366,179 @@ contract PQWalletTest is Test {
         mldsa.setExpected(address(pk2), d2);
         wallet.execute(bob, 0.25 ether, "", 0, FAKE_SIG);
         assertEq(bob.balance, 0.25 ether);
+    }
+
+    function _asOwner(bytes memory data) internal {
+        wallet.execute(address(wallet), 0, data, 0, FAKE_SIG); // the mock accepts any non-empty signature
+    }
+
+    function testGuardianRecovery() public {
+        address guardian = address(0x6A2D);
+        uint64 delay = 30 days;
+
+        // only the ML-DSA key (a self-call) appoints a guardian, and the window is bounded
+        vm.expectRevert("only self");
+        wallet.setGuardian(guardian, delay);
+        vm.expectRevert("delay");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 1 days)));
+        vm.expectRevert("delay");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 366 days)));
+        vm.expectRevert("guardian");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (address(wallet), delay)));
+        vm.expectRevert("guardian");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (entryPoint, delay)));
+        // a veto with nothing pending is a no-op that still consumes its nonce, so it cannot be replayed later
+        uint256 n = wallet.nonce();
+        _asOwner(abi.encodeCall(PQWallet.cancelRecovery, ()));
+        assertEq(wallet.nonce(), n + 1);
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, delay)));
+        assertEq(wallet.guardian(), guardian);
+
+        // only the guardian proposes, and only with a proof-of-possession from the new key
+        vm.expectRevert("only guardian");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        mldsa.setExpected(address(pk1), bytes32(0)); // from here on the mock checks the digest
+        vm.prank(guardian);
+        vm.expectRevert("bad new sig");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        mldsa.setExpected(address(pk2), wallet.recoveryPoPDigest(address(pk2)));
+        vm.expectEmit(address(wallet));
+        emit PQWallet.RecoveryProposed(guardian, address(pk2), uint64(block.timestamp) + delay);
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+
+        // the guardian cannot restart the timer, move funds, or finish early
+        vm.prank(guardian);
+        vm.expectRevert("pending");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        vm.prank(guardian);
+        vm.expectRevert("only self");
+        wallet.cancelRecovery();
+        vm.prank(guardian);
+        vm.expectRevert("only entryPoint");
+        wallet.executeFromEntryPoint(guardian, 1 ether, "");
+        vm.warp(block.timestamp + delay - 1);
+        vm.expectRevert("window");
+        wallet.finalizeRecovery();
+
+        // the current key vetoes inside the window
+        mldsa.setAcceptAny();
+        _asOwner(abi.encodeCall(PQWallet.cancelRecovery, ()));
+        assertEq(wallet.pendingPkAddr(), address(0));
+        vm.expectRevert("no proposal");
+        wallet.finalizeRecovery();
+
+        // without a veto the proposal takes effect after the window
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        vm.warp(block.timestamp + delay);
+        vm.recordLogs();
+        wallet.finalizeRecovery();
+        Vm.Log[] memory logs = vm.getRecordedLogs(); // KeyRotated only: a completed recovery is not reported as cancelled
+        assertEq(logs.length, 2);
+        assertEq(logs[0].topics[0], PQWallet.KeyRotated.selector);
+        assertEq(logs[1].topics[0], PQWallet.RecoveryFinalized.selector);
+        assertEq(wallet.pkAddr(), address(pk2));
+        assertEq(wallet.pendingPkAddr(), address(0));
+
+        // a guardian change drops a pending proposal; removing the guardian disables recovery
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk1), FAKE_SIG);
+        vm.expectEmit(address(wallet));
+        emit PQWallet.RecoveryCancelled(address(pk1));
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (address(0), 365 days)));
+        assertEq(wallet.pendingPkAddr(), address(0));
+        assertEq(wallet.recoveryDelay(), 0);
+        vm.prank(guardian);
+        vm.expectRevert("only guardian");
+        wallet.proposeRecovery(address(pk1), FAKE_SIG);
+    }
+
+    function testOwnerRotationDropsPendingRecovery() public {
+        address guardian = address(0x6A2D);
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 2 days)));
+        // the mock checks digests here, so the proposal passes only with the proof-of-possession of pk2
+        mldsa.setExpected(address(pk2), wallet.recoveryPoPDigest(address(pk2)));
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        bytes memory oldPoP = abi.encodePacked(wallet.recoveryPoPDigest(address(pk2)));
+        DummyPKStore pk3 = new DummyPKStore();
+        mldsa.setExpected(address(pk1), wallet.rotateDigest(address(pk3), wallet.nonce(), 0));
+        mldsa.setExpected(address(pk3), wallet.rotatePoPDigest(address(pk3), wallet.nonce()));
+        wallet.rotateKey(address(pk3), 0, FAKE_SIG, FAKE_SIG);
+        assertEq(wallet.pkAddr(), address(pk3));
+        vm.warp(block.timestamp + 2 days);
+        vm.expectRevert("no proposal");
+        wallet.finalizeRecovery();
+        // the proof-of-possession names the key it replaces, so the one made before the rotation no longer verifies
+        assertTrue(keccak256(oldPoP) != keccak256(abi.encodePacked(wallet.recoveryPoPDigest(address(pk2)))));
+        vm.prank(guardian);
+        vm.expectRevert("bad new sig");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+    }
+
+    function testRecoveryThroughBatchAndEntryPoint() public {
+        address guardian = address(0x6A2D);
+
+        // a user operation with the wallet as target appoints the guardian; the longest window is accepted
+        vm.prank(entryPoint);
+        wallet.executeFromEntryPoint(address(wallet), 0, abi.encodeCall(PQWallet.setGuardian, (guardian, 365 days)));
+        assertEq(wallet.guardian(), guardian);
+        assertEq(wallet.recoveryDelay(), 365 days);
+
+        // veto through an EntryPoint batch
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        PQWallet.Call[] memory calls = new PQWallet.Call[](1);
+        calls[0] = PQWallet.Call(address(wallet), 0, abi.encodeCall(PQWallet.cancelRecovery, ()));
+        vm.prank(entryPoint);
+        wallet.executeBatchFromEntryPoint(calls);
+        assertEq(wallet.pendingPkAddr(), address(0));
+
+        // a rotation through the EntryPoint drops a pending proposal
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        DummyPKStore pk3 = new DummyPKStore();
+        vm.prank(entryPoint);
+        wallet.rotateKeyFromEntryPoint(address(pk3), FAKE_SIG);
+        assertEq(wallet.pkAddr(), address(pk3));
+        assertEq(wallet.pendingPkAddr(), address(0));
+
+        // direct batch: veto and remove a hostile guardian in one signed operation
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        calls = new PQWallet.Call[](2);
+        calls[0] = PQWallet.Call(address(wallet), 0, abi.encodeCall(PQWallet.cancelRecovery, ()));
+        calls[1] = PQWallet.Call(address(wallet), 0, abi.encodeCall(PQWallet.setGuardian, (address(0), 0)));
+        wallet.executeBatch(calls, 0, FAKE_SIG);
+        assertEq(wallet.pendingPkAddr(), address(0));
+        assertEq(wallet.guardian(), address(0));
+
+        // a contract the owner calls through execute cannot reach the self-only functions
+        RecoveryHijacker hijacker = new RecoveryHijacker();
+        vm.expectRevert("only self");
+        wallet.execute(address(hijacker), 0, abi.encodeCall(RecoveryHijacker.attack, (wallet)), 0, FAKE_SIG);
+        assertEq(wallet.guardian(), address(0));
+    }
+
+    function testRecoveryKeyChecks() public {
+        address guardian = address(0x6A2D);
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 2 days)));
+
+        vm.startPrank(guardian);
+        vm.expectRevert("same pk");
+        wallet.proposeRecovery(address(pk1), FAKE_SIG);
+        vm.expectRevert(bytes("pk"));
+        wallet.proposeRecovery(address(0x9999), FAKE_SIG); // no code
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        vm.stopPrank();
+
+        // the proposed key contract must still hold the code it had when it was proposed
+        vm.etch(address(pk2), hex"00");
+        vm.warp(block.timestamp + 2 days);
+        vm.expectRevert("pk changed");
+        wallet.finalizeRecovery();
+        assertEq(wallet.pkAddr(), address(pk1));
     }
 
     function testSupportsInterfaceAndEmptyChecks() public {
