@@ -43,8 +43,26 @@ def verify_multiproof(root, depth, pos, leaves, proof):
     return pi == len(proof) and len(cur) == 1 and cur[0][1] == root
 
 def num_reveals(signed, proven, lam=128, log2q=64, model='qrom'):
+    """k_rev = ceil(num / log2(signed/proven)), num = lam + log2 q (classical) or lam + 2 log2 q + 4 (QROM).
+    For integer parameters: the smallest k with k * log2fp(signed/proven) >= num * 2^64, bit for bit the rule of pqcert and
+    of PQVault.propose. log2fp only rounds down, so k is never below the paper's ceiling and is one above it when the
+    quotient is within about 2^-57 (relative) of an integer. The float rule can be one below ((2^61 - 1)/2^60 rounds to 2)."""
     num = lam + log2q if model == 'classical' else lam + 2 * log2q + 4
-    return math.ceil(num / math.log2(signed / proven))
+    l = log2fp((signed << 64) // proven) if num == int(num) else 0
+    if l == 0: return math.ceil(num / math.log2(signed / proven))   # non-integer parameters, or ratio below 1 + 2^-64
+    return -(-(int(num) << 64) // l)
+
+def log2fp(x):
+    """log2(x / 2^64) * 2^64 for x >= 2^64 (0 below), truncated at every step: a port of PQVault.log2fp."""
+    if x < 1 << 64: return 0
+    n, y = 0, x >> 64
+    while y > 1: y >>= 1; n += 1
+    r, y = n << 64, x >> n
+    for i in range(64):
+        y = (y * y) >> 64
+        if y >= 2 << 64: y >>= 1; r |= 1 << (63 - i)
+    return r
+assert log2fp(3 << 64) == 0x195c01a39fbd6879f and num_reveals(20047864220, 10050588411) == 262  # as in pqcert and testLog2
 
 def coin(j, rs, ra, signed, proven, msg, n):
     d = h(b'CCOK-COIN-v2', L8(j), rs, ra, L8(signed), L8(proven), L8(n), msg)
@@ -75,10 +93,11 @@ def size(c):
 
 def verify(msg, proven, scheme, ra, c, model='qrom', total=None, n=None, min_ratio=1.1):
     m = SCHEMES[scheme]
-    if c['signed'] <= proven or c['k'] != num_reveals(c['signed'], proven, model=model): return False
+    if c['signed'] <= proven: return False
     if total is not None and c['signed'] > total: return False      # Ws <= W from verifier state
     if n is not None and c['n'] != n: return False                   # N from verifier state
     if c['signed'] < min_ratio * proven: return False                # bounds k_rev
+    if c['k'] != num_reveals(c['signed'], proven, model=model): return False
     depth = max(0, math.ceil(math.log2(c['n']))) if c['n'] > 1 else 0
     rev = c['rev']
     if not rev or len(rev) > c['k']: return False                    # |P| <= k_rev

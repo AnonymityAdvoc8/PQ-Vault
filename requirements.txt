@@ -1,5 +1,5 @@
 # Python experiments (tested with Python 3.10 and 3.13)
 numpy>=1.24          # sim/
 matplotlib>=3.7      # analysis/figs.py
-pqcrypto==1.0.0      # net/: FIPS 204 ML-DSA bindings (PQClean)
-# vault/gen_vectors.py runs in the ZKNOX venv created by vault/setup_and_test.sh
+pqcrypto==1.0.0      # net/: ML-DSA-44 (FIPS 204) bindings from backbone-hq/pqcrypto, whose Rust crates are not formally audited
+# vault/gen_vectors.py runs in the ZKNOX venv created by vault/setup_and_test.sh (Python 3.11+, vault/requirements-signer.txt)

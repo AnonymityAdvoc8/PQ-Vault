@@ -8,9 +8,11 @@ __pycache__/
 myenv/
 # Foundry workspace created by vault/setup_and_test.sh
 vault/_build/
-vault/results/*_local.txt
 out/
 cache/
+# outputs of the reproduction scripts; the committed result files are the runs reported in the paper
+*_local.jsonl
+*_local.txt
 # external checkouts
 hash-sig/
 # LaTeX build files

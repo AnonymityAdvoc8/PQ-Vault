@@ -2,15 +2,20 @@
 # Reproduce the L1 gas table of the paper (Table "Measured L1 gas of PQVault").
 #
 # Clones the ZKNOX ETHDILITHIUM verifiers at the commits we measured with, copies PQVault and its
-# tests into them, generates a real ML-DSA-44 certificate (1,024 attestors, 2^16-leaf list) and runs
-# the Foundry tests for the NIST and the packed verifier.
+# tests into them, generates a real ML-DSA-44 certificate (1,024 attestors, 2^16-leaf list) plus
+# two negative records, and runs the Foundry tests for the NIST and the packed verifier.
 #
-# Requirements: git, python3 (with venv), Foundry (forge 1.5.1; https://book.getfoundry.sh) and
-# network access to GitHub and PyPI. solc 0.8.30 is fetched by forge; to use a local binary instead,
-# set SOLC=/path/to/solc-0.8.30 (and FORGE_FLAGS=--offline if binaries.soliditylang.org is blocked).
+# Requirements: git, python3 3.11 or newer (with venv), Foundry 1.5.1 (the version the committed results
+# were measured with; other versions report different gas) and network access to GitHub and PyPI.
+# solc 0.8.30 is fetched by forge; to use a local binary instead, set SOLC=/path/to/solc-0.8.30
+# (and FORGE_FLAGS=--offline if binaries.soliditylang.org is blocked).
+# The Python packages of the ZKNOX reference signer come from requirements-signer.txt: the packages of
+# its requirements.txt at NIST_COMMIT, with exact versions.
 #
-# Output: results/vault_nist_local.txt and results/vault_packed_local.txt. The GAS/OPENALL lines must
-# match results/vault_nist_v3.txt and results/vault_packed_v3.txt (checked at the end).
+# It also runs the PQVaultV2 and PQWallet tests in the NIST checkout (no gas comparison for those).
+#
+# Output: results/vault_nist_local.txt and results/vault_packed_local.txt. Their test names and GAS/OPENALL
+# lines must match results/vault_nist_v5.txt and results/vault_packed_v5.txt (checked at the end).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +37,11 @@ prepare() {  # $1 = dir, $2 = branch, $3 = commit, $4 = test file, $5 = fs_permi
   cp "$HERE/test/$4" "$d/test/"
   mkdir -p "$d/vault"
   cp "$HERE/gen_vectors.py" "$d/vault/"
-  grep -q '^fs_permissions' "$d/foundry.toml" || sed -i "/^ffi = true/a $5" "$d/foundry.toml"
+  if ! grep -q '^fs_permissions' "$d/foundry.toml"; then    # -i with a suffix: BSD and GNU sed
+    sed -i.bak "/^ffi = true/a\\
+$5
+" "$d/foundry.toml" && rm -f "$d/foundry.toml.bak"
+  fi
 }
 
 prepare nist main "$NIST_COMMIT" PQVault_nist.t.sol \
@@ -40,30 +49,38 @@ prepare nist main "$NIST_COMMIT" PQVault_nist.t.sol \
 prepare packed exp/packed-verifier "$PACKED_COMMIT" PQVault_packed.t.sol \
   'fs_permissions = [{ access = "read", path = "./vault" }, { access = "read", path = "./test" }]'
 
-# ZKNOX python signer, used by gen_vectors.py
+# PQVaultV2 and PQWallet: built and tested in the NIST checkout (the e2e test uses its verifier and vectors.bin)
+mkdir -p "$WORK/nist/src/interfaces" "$WORK/nist/src/wallet"
+cp "$HERE/src/PQVaultV2.sol" "$WORK/nist/src/"
+cp "$HERE"/src/interfaces/*.sol "$WORK/nist/src/interfaces/"
+cp "$HERE"/src/wallet/*.sol "$WORK/nist/src/wallet/"
+cp "$HERE/test/PQVaultV2.t.sol" "$HERE"/test/PQWallet*.t.sol "$WORK/nist/test/"
+
+# ZKNOX python signer, used by gen_vectors.py. An existing environment is brought to the pinned versions.
 PY="$WORK/nist/pythonref/myenv/bin/python"
-if [ ! -x "$PY" ]; then
-  python3 -m venv "$WORK/nist/pythonref/myenv"
-  "$WORK/nist/pythonref/myenv/bin/pip" install -q -r "$WORK/nist/pythonref/requirements.txt" eth_abi pycryptodome
-fi
+[ -x "$PY" ] || python3 -m venv "$WORK/nist/pythonref/myenv"
+"$WORK/nist/pythonref/myenv/bin/pip" install -q -r "$HERE/requirements-signer.txt"
 if [ ! -f "$WORK/nist/vault/vectors.bin" ]; then
-  (cd "$WORK/nist" && "$PY" vault/gen_vectors.py 1024)       # about 45 s
+  (cd "$WORK/nist" && "$PY" vault/gen_vectors.py 1024)       # about 20 s
 fi
 cmp -s <(python3 -m json.tool "$WORK/nist/vault/vectors_meta.json") <(python3 -m json.tool "$HERE/vectors_meta.json") \
   && echo "vectors match vectors_meta.json" || echo "WARNING: generated vectors differ from vectors_meta.json"
 cp "$WORK/nist/vault/vectors.bin" "$WORK/nist/vault/vectors_meta.json" "$WORK/packed/vault/"
 
 run() {  # $1 = dir, $2 = test file, $3 = output
-  (cd "$WORK/$1" && forge test "${USE[@]}" "${EXTRA[@]}" --match-path "test/$2" -vv --gas-limit 300000000000) | tee "$HERE/results/$3"
+  # ${VAR[@]+"${VAR[@]}"}: an empty array is unbound under set -u in bash 3.2 (macOS)
+  (cd "$WORK/$1" && forge test ${USE[@]+"${USE[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} --match-path "test/$2" -vv --gas-limit 300000000000) | tee "$HERE/results/$3"
 }
 run nist PQVault_nist.t.sol vault_nist_local.txt
 run packed PQVault_packed.t.sol vault_packed_local.txt
+(cd "$WORK/nist" && forge test ${USE[@]+"${USE[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} --match-path 'test/{PQVaultV2,PQWallet}*.t.sol')
 
-strip() { grep -E 'GAS|OPENALL|\[PASS\]|\[FAIL' "$1" | sed 's/ (gas: [0-9]*)//'; }
+# The gas of a fuzz test (runs, mean, median) changes with its random inputs and is not compared.
+strip() { grep -E 'GAS|OPENALL|\[PASS\]|\[FAIL' "$1" | sed -E 's/ \(gas: [0-9]+\)//; s/ \(runs: [0-9]+, [^)]*\)//'; }
 for v in nist packed; do
-  if diff <(strip "$HERE/results/vault_${v}_local.txt") <(strip "$HERE/results/vault_${v}_v3.txt") >/dev/null; then
-    echo "$v: gas identical to results/vault_${v}_v3.txt"
+  if diff <(strip "$HERE/results/vault_${v}_local.txt") <(strip "$HERE/results/vault_${v}_v5.txt") >/dev/null; then
+    echo "$v: tests and gas identical to results/vault_${v}_v5.txt"
   else
-    echo "$v: gas differs from results/vault_${v}_v3.txt"; exit 1
+    echo "$v: results differ from results/vault_${v}_v5.txt"; exit 1
   fi
 done

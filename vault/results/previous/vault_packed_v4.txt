@@ -1,0 +1,97 @@
+Compiling 35 files with Solc 0.8.30
+Solc 0.8.30 finished in 6.01s
+Compiler run successful!
+
+Ran 1 test for test/PQVault_packed.t.sol:PQVaultBadKeyTest
+[PASS] testMalformedKeyContractFailsClosed() (gas: 754996)
+Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 26.75ms (332.21µs CPU time)
+
+Ran 21 tests for test/PQVault_packed.t.sol:PQVaultTest
+[PASS] testCommittedBadRecordRejects() (gas: 695618)
+[PASS] testCommittedBadSignatureRejects() (gas: 2251345)
+[PASS] testDirectVerification() (gas: 350499954)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+  GAS verifyDirect (all coins) exec/calldataBytes/txTotal: 166624289 809220 178554101
+  distinct reveals / coins: 130 193
+
+[PASS] testDisputeForgedRecordRejected() (gas: 753523)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testDisputeHonestRelayer() (gas: 2641616)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+  GAS challenge exec/calldataBytes/txTotal: 34670 68 56014
+  GAS respond (one ML-DSA verify) exec/calldataBytes/txTotal: 1252191 4228 1335007
+
+[PASS] testEvents() (gas: 64102984)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 296237 388 321657
+
+[PASS] testExactK() (gas: 366973)
+[PASS] testFinalizeBlockedWhileOpen() (gas: 2014759)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testHappyPathAndWithdraw() (gas: 786215)
+Logs:
+  GAS deposit exec/calldataBytes/txTotal: 14226 36 35430
+  GAS propose exec/calldataBytes/txTotal: 296238 388 321658
+  GAS finalize exec/calldataBytes/txTotal: 70763 36 91967
+  GAS claim exec/calldataBytes/txTotal: 9756 4 30820
+  GAS withdraw exec/calldataBytes/txTotal: 72263 868 104619
+
+[PASS] testKeyRegistrationCost() (gas: 255165894)
+Logs:
+  GAS register expanded ML-DSA-44 key (SSTORE2) exec/bytes: 6453691 22400
+  GAS register expanded ML-DSA-44 key (SSTORE2), fresh call frame exec/bytes: 4535454 22400
+
+[PASS] testLateChallengeTimeout() (gas: 483673)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testLog2() (gas: 16235)
+Logs:
+  log2(3) * 1e6 and gas: 1584962 12770
+
+[PASS] testLog2NeverUnderCountsFuzz(uint64,uint64) (runs: 256, μ: 48523, ~: 48861)
+[PASS] testOmegaSubstitutionRejected() (gas: 702119)
+[PASS] testOpenAll() (gas: 322781524)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+  GAS challengeAll exec/calldataBytes/txTotal: 4897 36 26101
+  GAS postRecords batch 0 (31 records) exec/calldataBytes/txTotal: 340285 129060 4774590
+  GAS postRecords batch 1 (31 records) exec/calldataBytes/txTotal: 318850 129060 4774590
+  GAS postRecords batch 2 (31 records) exec/calldataBytes/txTotal: 318865 129060 4774860
+  GAS postRecords batch 3 (31 records) exec/calldataBytes/txTotal: 319300 129060 4776330
+  GAS postRecords batch 4 (31 records) exec/calldataBytes/txTotal: 318925 129060 4774560
+  GAS postRecords batch 5 (31 records) exec/calldataBytes/txTotal: 319270 129060 4775730
+  GAS postRecords batch 6 (7 records) exec/calldataBytes/txTotal: 67303 29220 1094940
+  OPENALL k / txs (<=128KB each) / total calldata bytes: 193 7 803580
+  OPENALL total exec gas / total tx gas (EIP-7623): 2002798 29745600
+
+[PASS] testOpenAllTimeout() (gas: 3529044)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testRefundChallenge() (gas: 777831)
+[PASS] testReproposeAfterReject() (gas: 1072587)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testTamperedSigPathReverts() (gas: 802763)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testThirdPartyWrongPkAddrReverts() (gas: 2050310)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+[PASS] testWithdrawOnlyOnce() (gas: 624077)
+Logs:
+  GAS propose exec/calldataBytes/txTotal: 300737 388 326157
+
+Suite result: ok. 21 passed; 0 failed; 0 skipped; finished in 439.29ms (816.80ms CPU time)
+
+Ran 2 test suites in 439.68ms (466.04ms CPU time): 22 tests passed, 0 failed, 0 skipped (22 total tests)
