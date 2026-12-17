@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.25;
+
+import "forge-std/Test.sol";
+import {IMLDSA} from "../src/interfaces/IMLDSA.sol";
+import {PackedUserOperation} from "../src/interfaces/IERC4337.sol";
+import {PQWallet} from "../src/wallet/PQWallet.sol";
+import {PQWalletFactory} from "../src/wallet/PQWalletFactory.sol";
+
+contract DummyPKStore {
+    uint256 public constant DUMMY = 1;
+}
+
+contract RevertingMLDSA is IMLDSA {
+    function verify(bytes memory, bytes memory, bytes memory, bytes memory) external pure returns (bool) {
+        revert("sig length");
+    }
+}
+
+contract WalletMockMLDSA is IMLDSA {
+    mapping(address => mapping(bytes32 => bool)) public allowed;
+    bool public enforceDigest;
+
+    function setExpected(address pk, bytes32 d) external {
+        enforceDigest = true;
+        allowed[pk][d] = true;
+    }
+
+    function setAcceptAny() external {
+        enforceDigest = false;
+    }
+
+    function verify(bytes memory pk, bytes memory m, bytes memory signature, bytes memory) external view returns (bool) {
+        if (signature.length == 0) return false;
+        if (!enforceDigest) return true;
+        if (pk.length != 20 || m.length != 32) return false;
+        address pkAddr;
+        bytes32 digest;
+        assembly {
+            pkAddr := shr(96, mload(add(pk, 32)))
+            digest := mload(add(m, 32))
+        }
+        return allowed[pkAddr][digest];
+    }
+}
+
+contract WalletMockERC20 {
+    mapping(address => uint256) public balanceOf;
+    function mint(address to, uint256 amount) external { balanceOf[to] += amount; }
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(balanceOf[msg.sender] >= amount, "bal");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+contract WalletMockERC721 {
+    mapping(uint256 => address) public ownerOf;
+    function mint(address to, uint256 id) external { ownerOf[id] = to; }
+    function safeTransferFrom(address from, address to, uint256 id) external {
+        require(ownerOf[id] == from && msg.sender == from, "auth");
+        ownerOf[id] = to;
+        if (to.code.length > 0) {
+            bytes4 ret = PQWallet(payable(to)).onERC721Received(msg.sender, from, id, "");
+            require(ret == PQWallet.onERC721Received.selector, "erc721 receiver");
+        }
+    }
+}
+
+contract WalletMockERC1155 {
+    mapping(address => mapping(uint256 => uint256)) public balanceOf;
+    function mint(address to, uint256 id, uint256 amount) external { balanceOf[to][id] += amount; }
+    function safeTransferFrom(address from, address to, uint256 id, uint256 value, bytes calldata data) external {
+        require(from == msg.sender, "auth");
+        require(balanceOf[from][id] >= value, "bal");
+        balanceOf[from][id] -= value;
+        balanceOf[to][id] += value;
+        if (to.code.length > 0) {
+            bytes4 ret = PQWallet(payable(to)).onERC1155Received(msg.sender, from, id, value, data);
+            require(ret == PQWallet.onERC1155Received.selector, "erc1155 receiver");
+        }
+    }
+}
+
+/// Malicious target that attempts to reenter PQWallet.execute during a call.
+contract ReentrantTarget {
+    PQWallet public wallet;
+    bool public attempted;
+    bool public reenterSucceeded;
+
+    constructor(PQWallet _wallet) { wallet = _wallet; }
+
+    function attack() external {
+        if (!attempted) {
+            attempted = true;
+            try wallet.execute(address(this), 0, "", 0, hex"1234") {
+                reenterSucceeded = true;
+            } catch {}
+        }
+    }
+}
+
+contract PQWalletTest is Test {
+    WalletMockMLDSA mldsa;
+    DummyPKStore pk1;
+    DummyPKStore pk2;
+    PQWalletFactory factory;
+    PQWallet wallet;
+
+    WalletMockERC20 token;
+    WalletMockERC721 nft;
+    WalletMockERC1155 multi;
+
+    address entryPoint = address(0xE007);
+    address bob = address(0xB0B);
+    bytes constant FAKE_SIG = hex"1234";
+
+    function setUp() public {
+        mldsa = new WalletMockMLDSA();
+        pk1 = new DummyPKStore();
+        pk2 = new DummyPKStore();
+        factory = new PQWalletFactory();
+        wallet = factory.createAccount(mldsa, entryPoint, address(pk1), bytes32(uint256(1)));
+
+        token = new WalletMockERC20();
+        nft = new WalletMockERC721();
+        multi = new WalletMockERC1155();
+
+        vm.deal(address(wallet), 5 ether);
+    }
+
+    function testConstructorGuards() public {
+        vm.expectRevert("mldsa");
+        new PQWallet(IMLDSA(address(0)), entryPoint, address(pk1));
+
+        // EOA (no code) cannot be a pkAddr
+        vm.expectRevert(bytes("pk"));
+        new PQWallet(mldsa, entryPoint, address(0x1234));
+    }
+
+    function testValidateUserOpReturnsFailedWhenVerifierReverts() public {
+        PQWallet w = new PQWallet(new RevertingMLDSA(), entryPoint, address(pk1));
+        PackedUserOperation memory op;
+        op.signature = FAKE_SIG;
+        vm.prank(entryPoint);
+        assertEq(w.validateUserOp(op, keccak256("h"), 0), 1);
+    }
+
+    function testFactoryPredictAndIdempotentCreate() public {
+        bytes32 salt = bytes32(uint256(42));
+        address predicted = factory.predictAddress(mldsa, entryPoint, address(pk1), salt);
+        PQWallet deployed = factory.createAccount(mldsa, entryPoint, address(pk1), salt);
+        assertEq(address(deployed), predicted);
+
+        PQWallet again = factory.createAccount(mldsa, entryPoint, address(pk1), salt);
+        assertEq(address(again), predicted);
+    }
+
+    function testERC4337ValidateUserOpAndExecute() public {
+        token.mint(address(wallet), 500e18);
+        bytes32 userOpHash = keccak256("mock-user-op-hash");
+        mldsa.setExpected(address(pk1), userOpHash);
+
+        PackedUserOperation memory op = PackedUserOperation({
+            sender: address(wallet),
+            nonce: 0,
+            initCode: "",
+            callData: "",
+            accountGasLimits: bytes32(0),
+            preVerificationGas: 0,
+            gasFees: bytes32(0),
+            paymasterAndData: "",
+            signature: FAKE_SIG
+        });
+
+        vm.expectRevert("only entryPoint");
+        wallet.validateUserOp(op, userOpHash, 0);
+
+        uint256 epBefore = entryPoint.balance;
+        vm.prank(entryPoint);
+        uint256 res = wallet.validateUserOp(op, userOpHash, 0.05 ether);
+        assertEq(res, 0);
+        assertEq(entryPoint.balance - epBefore, 0.05 ether);
+
+        vm.prank(entryPoint);
+        uint256 bad = wallet.validateUserOp(op, keccak256("wrong"), 0);
+        assertEq(bad, 1);
+
+        vm.prank(entryPoint);
+        wallet.executeFromEntryPoint(
+            address(token),
+            0,
+            abi.encodeWithSelector(WalletMockERC20.transfer.selector, bob, 125e18)
+        );
+        assertEq(token.balanceOf(bob), 125e18);
+    }
+
+    function testERC4337BatchAndKeyRotation() public {
+        token.mint(address(wallet), 100e18);
+        PQWallet.Call[] memory calls = new PQWallet.Call[](2);
+        calls[0] = PQWallet.Call({target: bob, value: 0.2 ether, data: ""});
+        calls[1] = PQWallet.Call({
+            target: address(token),
+            value: 0,
+            data: abi.encodeWithSelector(WalletMockERC20.transfer.selector, bob, 50e18)
+        });
+
+        vm.expectRevert("only entryPoint");
+        wallet.executeBatchFromEntryPoint(calls);
+
+        vm.prank(entryPoint);
+        wallet.executeBatchFromEntryPoint(calls);
+        assertEq(bob.balance, 0.2 ether);
+        assertEq(token.balanceOf(bob), 50e18);
+
+        vm.expectRevert("only entryPoint");
+        wallet.rotateKeyFromEntryPoint(address(pk2), FAKE_SIG);
+
+        // Missing/invalid proof-of-possession from pk2 reverts
+        vm.prank(entryPoint);
+        vm.expectRevert("bad new sig");
+        wallet.rotateKeyFromEntryPoint(address(pk2), "");
+
+        // Valid proof-of-possession from pk2 succeeds
+        bytes32 pop = wallet.rotatePoPDigest(address(pk2), wallet.nonce());
+        mldsa.setExpected(address(pk2), pop);
+        vm.prank(entryPoint);
+        wallet.rotateKeyFromEntryPoint(address(pk2), FAKE_SIG);
+        assertEq(wallet.pkAddr(), address(pk2));
+    }
+
+    function testStandaloneModeDisablesEntryPoint() public {
+        PQWallet standalone = factory.createAccount(mldsa, address(0), address(pk1), bytes32(uint256(99)));
+        vm.prank(address(0));
+        vm.expectRevert("only entryPoint");
+        standalone.executeFromEntryPoint(bob, 0, "");
+    }
+
+    function testExecuteETHAndReplayProtection() public {
+        uint64 dl = uint64(block.timestamp + 1 hours);
+        bytes32 d = wallet.execDigest(bob, 1 ether, "", 0, dl);
+        mldsa.setExpected(address(pk1), d);
+
+        uint256 before = bob.balance;
+        wallet.execute(bob, 1 ether, "", dl, FAKE_SIG);
+        assertEq(bob.balance - before, 1 ether);
+        assertEq(wallet.nonce(), 1);
+
+        vm.expectRevert("bad sig");
+        wallet.execute(bob, 1 ether, "", dl, FAKE_SIG);
+    }
+
+    function testExecuteExpiredReverts() public {
+        vm.warp(1000);
+        uint64 dl = uint64(block.timestamp - 1);
+        bytes32 d = wallet.execDigest(bob, 1 ether, "", 0, dl);
+        mldsa.setExpected(address(pk1), d);
+
+        vm.expectRevert("expired");
+        wallet.execute(bob, 1 ether, "", dl, FAKE_SIG);
+    }
+
+    function testRevertBubblingAndBatchAtomicity() public {
+        token.mint(address(wallet), 10e18);
+
+        // Single call bubbles exact revert string ("bal")
+        bytes memory badTransfer = abi.encodeWithSelector(WalletMockERC20.transfer.selector, bob, 999e18);
+        bytes32 d = wallet.execDigest(address(token), 0, badTransfer, 0, 0);
+        mldsa.setExpected(address(pk1), d);
+        vm.expectRevert(bytes("bal"));
+        wallet.execute(address(token), 0, badTransfer, 0, FAKE_SIG);
+        assertEq(wallet.nonce(), 0);
+
+        // Batch: 1st call succeeds, 2nd reverts => entire batch rolls back including ETH transfer & nonce
+        PQWallet.Call[] memory calls = new PQWallet.Call[](2);
+        calls[0] = PQWallet.Call({target: bob, value: 1 ether, data: ""});
+        calls[1] = PQWallet.Call({target: address(token), value: 0, data: badTransfer});
+        bytes32 bd = wallet.batchDigest(calls, 0, 0);
+        mldsa.setExpected(address(pk1), bd);
+
+        uint256 bobBefore = bob.balance;
+        vm.expectRevert(bytes("bal"));
+        wallet.executeBatch(calls, 0, FAKE_SIG);
+        assertEq(bob.balance, bobBefore);
+        assertEq(wallet.nonce(), 0);
+    }
+
+    function testReentrancyBlocked() public {
+        ReentrantTarget target = new ReentrantTarget(wallet);
+        mldsa.setAcceptAny();
+        wallet.execute(address(target), 0, abi.encodeWithSelector(ReentrantTarget.attack.selector), 0, FAKE_SIG);
+        assertTrue(target.attempted());
+        assertFalse(target.reenterSucceeded());
+    }
+
+    function testExecuteBatchETH_ERC20_ERC721_ERC1155() public {
+        token.mint(address(wallet), 100e18);
+        nft.mint(address(wallet), 7);
+        multi.mint(address(wallet), 3, 25);
+
+        PQWallet.Call[] memory calls = new PQWallet.Call[](4);
+        calls[0] = PQWallet.Call({target: bob, value: 0.5 ether, data: ""});
+        calls[1] = PQWallet.Call({
+            target: address(token),
+            value: 0,
+            data: abi.encodeWithSelector(WalletMockERC20.transfer.selector, bob, 40e18)
+        });
+        calls[2] = PQWallet.Call({
+            target: address(nft),
+            value: 0,
+            data: abi.encodeWithSelector(WalletMockERC721.safeTransferFrom.selector, address(wallet), bob, 7)
+        });
+        calls[3] = PQWallet.Call({
+            target: address(multi),
+            value: 0,
+            data: abi.encodeWithSelector(WalletMockERC1155.safeTransferFrom.selector, address(wallet), bob, 3, 10, "")
+        });
+
+        bytes32 d = wallet.batchDigest(calls, 0, 0);
+        mldsa.setExpected(address(pk1), d);
+
+        wallet.executeBatch(calls, 0, FAKE_SIG);
+        assertEq(bob.balance, 0.5 ether);
+        assertEq(token.balanceOf(bob), 40e18);
+        assertEq(nft.ownerOf(7), bob);
+        assertEq(multi.balanceOf(bob, 3), 10);
+        assertEq(wallet.nonce(), 1);
+    }
+
+    function testRotateKeyAndGuards() public {
+        // Rotating to same key reverts
+        bytes32 sameD = wallet.rotateDigest(address(pk1), 0, 0);
+        mldsa.setExpected(address(pk1), sameD);
+        vm.expectRevert("same pk");
+        wallet.rotateKey(address(pk1), 0, FAKE_SIG, FAKE_SIG);
+
+        // Rotating to EOA reverts
+        bytes32 badD = wallet.rotateDigest(address(0x9999), 0, 0);
+        mldsa.setExpected(address(pk1), badD);
+        vm.expectRevert(bytes("pk"));
+        wallet.rotateKey(address(0x9999), 0, FAKE_SIG, FAKE_SIG);
+
+        // Rotating without valid proof-of-possession from pk2 reverts
+        bytes32 d = wallet.rotateDigest(address(pk2), 0, 0);
+        mldsa.setExpected(address(pk1), d);
+        vm.expectRevert("bad new sig");
+        wallet.rotateKey(address(pk2), 0, FAKE_SIG, FAKE_SIG);
+
+        // Valid dual-signed rotation (currentSig from pk1 + newKeySig from pk2)
+        bytes32 pop = wallet.rotatePoPDigest(address(pk2), 0);
+        mldsa.setExpected(address(pk2), pop);
+        wallet.rotateKey(address(pk2), 0, FAKE_SIG, FAKE_SIG);
+        assertEq(wallet.pkAddr(), address(pk2));
+        assertEq(wallet.pkHash(), address(pk2).codehash);
+        assertEq(wallet.nonce(), 1);
+
+        bytes32 d2 = wallet.execDigest(bob, 0.25 ether, "", 1, 0);
+        mldsa.setExpected(address(pk2), d2);
+        wallet.execute(bob, 0.25 ether, "", 0, FAKE_SIG);
+        assertEq(bob.balance, 0.25 ether);
+    }
+
+    function testSupportsInterfaceAndEmptyChecks() public {
+        assertTrue(wallet.supportsInterface(0x01ffc9a7)); // ERC165
+        assertTrue(wallet.supportsInterface(0x150b7a02)); // ERC721Receiver
+        assertTrue(wallet.supportsInterface(0x4e2312e0)); // ERC1155Receiver
+        assertFalse(wallet.supportsInterface(0xdeadbeef));
+
+        vm.expectRevert("target");
+        wallet.execute(address(0), 0, "", 0, FAKE_SIG);
+
+        PQWallet.Call[] memory empty = new PQWallet.Call[](0);
+        vm.expectRevert("empty");
+        wallet.executeBatch(empty, 0, FAKE_SIG);
+    }
+}
