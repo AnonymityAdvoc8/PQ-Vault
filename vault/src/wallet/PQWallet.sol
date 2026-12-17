@@ -2,6 +2,13 @@
 // PQWallet: per-user post-quantum smart contract wallet authenticated by ML-DSA (FIPS 204).
 // Supports ETH, ERC-20, ERC-721, ERC-1155, arbitrary calls, batched execution, key rotation,
 // and ERC-4337 v0.7 Account Abstraction (IAccount). NOT AUDITED.
+//
+// Optional guardian recovery: the ML-DSA key may appoint one guardian (any address). The guardian can do one thing:
+// propose a new ML-DSA key, which takes effect after a veto window unless the current key cancels it. A guardian
+// that is an ECDSA account is only as strong as the owner's attention after Q-day: prefer another PQWallet as
+// guardian, a long window, and an alert on GuardianSet and RecoveryProposed. Signing software must decode calls whose
+// target is the wallet itself: a signed setGuardian hands the wallet to that guardian after the window. Recovery
+// replaces a lost key; it does not help against a stolen one, whose holder can veto and remove the guardian.
 pragma solidity ^0.8.25;
 
 import {IMLDSA} from "../interfaces/IMLDSA.sol";
@@ -23,8 +30,20 @@ contract PQWallet is IAccount {
     bytes32 public pkHash;   // EXTCODEHASH of pkAddr
     uint256 public nonce;    // direct-execution nonce (ERC-4337 nonces are managed by EntryPoint)
 
+    uint64 public constant MIN_RECOVERY_DELAY = 2 days;
+    uint64 public constant MAX_RECOVERY_DELAY = 365 days;
+    address public guardian;          // address(0): recovery disabled
+    uint64 public recoveryDelay;      // veto window applied to the next proposal
+    address public pendingPkAddr;     // proposed key; address(0): no proposal pending
+    bytes32 public pendingPkHash;
+    uint64 public recoveryReadyAt;
+
     uint256 private _locked = 1;
 
+    event GuardianSet(address indexed guardian, uint64 recoveryDelay);
+    event RecoveryProposed(address indexed guardian, address indexed newPkAddr, uint64 readyAt);
+    event RecoveryCancelled(address indexed newPkAddr); // vetoed, or dropped by a rotation or a guardian change
+    event RecoveryFinalized(address indexed newPkAddr);
     event Received(address indexed from, uint256 amount);
     event Executed(uint256 indexed nonce, address indexed target, uint256 value, bytes data);
     event ExecutedBatch(uint256 indexed nonce, uint256 count);
@@ -38,6 +57,13 @@ contract PQWallet is IAccount {
         _locked = 2;
         _;
         _locked = 1;
+    }
+
+    /// Reached only through execute/executeBatch or the EntryPoint paths with target = this wallet, so only the
+    /// ML-DSA key can authorize it.
+    modifier onlySelf() {
+        require(msg.sender == address(this), "only self");
+        _;
     }
 
     modifier onlyEntryPoint() {
@@ -241,6 +267,70 @@ contract PQWallet is IAccount {
         _rotateKey(newPkAddr, n, newKeySig);
     }
 
+    // ---------------- guardian recovery ----------------
+    /// Appoint, replace or remove (address(0)) the guardian and set the veto window. Drops any pending proposal.
+    function setGuardian(address newGuardian, uint64 delay) external onlySelf {
+        if (newGuardian == address(0)) {
+            delay = 0;
+        } else {
+            // the wallet or its EntryPoint as guardian could only act with the ML-DSA key: recovery in name only
+            require(newGuardian != address(this) && newGuardian != entryPoint, "guardian");
+            require(delay >= MIN_RECOVERY_DELAY && delay <= MAX_RECOVERY_DELAY, "delay");
+        }
+        _dropPending();
+        guardian = newGuardian;
+        recoveryDelay = delay;
+        emit GuardianSet(newGuardian, delay);
+    }
+
+    /// Digest the proposed key signs to prove it exists and is held. Not bound to the direct nonce: the owner's own
+    /// activity must not invalidate it, and replaying it only lets the guardian propose the same key again.
+    function recoveryPoPDigest(address newPkAddr) public view returns (bytes32) {
+        return keccak256(abi.encode("PQW-RECOVER-POP-v1", block.chainid, address(this), pkAddr, newPkAddr));
+    }
+
+    /// Guardian only: propose a new ML-DSA key. One proposal at a time, so the timer cannot be restarted.
+    function proposeRecovery(address newPkAddr, bytes calldata newKeySig) external {
+        require(guardian != address(0) && msg.sender == guardian, "only guardian");
+        require(pendingPkAddr == address(0), "pending");
+        require(newPkAddr != pkAddr, "same pk");
+        bytes32 newHash = newPkAddr.codehash;
+        require(newPkAddr.code.length > 0 && newHash != bytes32(0), "pk");
+        require(
+            mldsa.verify(abi.encodePacked(newPkAddr), abi.encodePacked(recoveryPoPDigest(newPkAddr)), newKeySig, ""),
+            "bad new sig"
+        );
+        uint64 readyAt = uint64(block.timestamp) + recoveryDelay;
+        pendingPkAddr = newPkAddr;
+        pendingPkHash = newHash;
+        recoveryReadyAt = readyAt;
+        emit RecoveryProposed(msg.sender, newPkAddr, readyAt);
+    }
+
+    /// The current ML-DSA key vetoes the pending proposal. With nothing pending it does nothing instead of
+    /// reverting: a reverted direct call keeps its nonce, and anyone could replay it later to veto a real recovery.
+    function cancelRecovery() external onlySelf {
+        _dropPending();
+    }
+
+    /// Anyone may complete a proposal the owner did not veto within the window.
+    function finalizeRecovery() external {
+        address newPk = pendingPkAddr;
+        require(newPk != address(0), "no proposal");
+        require(block.timestamp >= recoveryReadyAt, "window");
+        bytes32 newHash = pendingPkHash;
+        require(newPk.codehash == newHash, "pk changed");
+        address oldPk = pkAddr;
+        pendingPkAddr = address(0); // cleared here, not with _dropPending: this proposal was not cancelled
+        pendingPkHash = bytes32(0);
+        recoveryReadyAt = 0;
+        pkAddr = newPk;
+        pkHash = newHash;
+        nonce++; // if newPk was the wallet's key before, its old signature for this nonce must not come back to life
+        emit KeyRotated(oldPk, newPk, newHash);
+        emit RecoveryFinalized(newPk);
+    }
+
     // ---------------- token receiver hooks ----------------
     function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
         return this.onERC721Received.selector;
@@ -274,9 +364,19 @@ contract PQWallet is IAccount {
         bytes32 popDigest = rotatePoPDigest(newPkAddr, _nonce);
         require(mldsa.verify(abi.encodePacked(newPkAddr), abi.encodePacked(popDigest), newKeySig, ""), "bad new sig");
         address oldPk = pkAddr;
+        _dropPending(); // a rotation by the current key overrides a guardian proposal
         pkAddr = newPkAddr;
         pkHash = newHash;
         emit KeyRotated(oldPk, newPkAddr, newHash);
+    }
+
+    function _dropPending() internal {
+        address p = pendingPkAddr;
+        if (p == address(0)) return;
+        pendingPkAddr = address(0);
+        pendingPkHash = bytes32(0);
+        recoveryReadyAt = 0;
+        emit RecoveryCancelled(p);
     }
 
     function _verifyAndConsume(bytes32 digest, uint64 deadline, bytes calldata sig) internal {

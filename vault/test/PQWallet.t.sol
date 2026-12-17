@@ -361,6 +361,105 @@ contract PQWalletTest is Test {
         assertEq(bob.balance, 0.25 ether);
     }
 
+    function _asOwner(bytes memory data) internal {
+        wallet.execute(address(wallet), 0, data, 0, FAKE_SIG); // the mock accepts any non-empty signature
+    }
+
+    function testGuardianRecovery() public {
+        address guardian = address(0x6A2D);
+        uint64 delay = 30 days;
+
+        // only the ML-DSA key (a self-call) appoints a guardian, and the window is bounded
+        vm.expectRevert("only self");
+        wallet.setGuardian(guardian, delay);
+        vm.expectRevert("delay");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 1 days)));
+        vm.expectRevert("delay");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 366 days)));
+        vm.expectRevert("guardian");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (address(wallet), delay)));
+        vm.expectRevert("guardian");
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (entryPoint, delay)));
+        // a veto with nothing pending is a no-op that still consumes its nonce, so it cannot be replayed later
+        uint256 n = wallet.nonce();
+        _asOwner(abi.encodeCall(PQWallet.cancelRecovery, ()));
+        assertEq(wallet.nonce(), n + 1);
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, delay)));
+        assertEq(wallet.guardian(), guardian);
+
+        // only the guardian proposes, and only with a proof-of-possession from the new key
+        vm.expectRevert("only guardian");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        mldsa.setExpected(address(pk1), bytes32(0)); // from here on the mock checks the digest
+        vm.prank(guardian);
+        vm.expectRevert("bad new sig");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        mldsa.setExpected(address(pk2), wallet.recoveryPoPDigest(address(pk2)));
+        vm.expectEmit(address(wallet));
+        emit PQWallet.RecoveryProposed(guardian, address(pk2), uint64(block.timestamp) + delay);
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+
+        // the guardian cannot restart the timer, move funds, or finish early
+        vm.prank(guardian);
+        vm.expectRevert("pending");
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        vm.prank(guardian);
+        vm.expectRevert("only self");
+        wallet.cancelRecovery();
+        vm.prank(guardian);
+        vm.expectRevert("only entryPoint");
+        wallet.executeFromEntryPoint(guardian, 1 ether, "");
+        vm.warp(block.timestamp + delay - 1);
+        vm.expectRevert("window");
+        wallet.finalizeRecovery();
+
+        // the current key vetoes inside the window
+        mldsa.setAcceptAny();
+        _asOwner(abi.encodeCall(PQWallet.cancelRecovery, ()));
+        assertEq(wallet.pendingPkAddr(), address(0));
+        vm.expectRevert("no proposal");
+        wallet.finalizeRecovery();
+
+        // without a veto the proposal takes effect after the window
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        vm.warp(block.timestamp + delay);
+        vm.recordLogs();
+        wallet.finalizeRecovery();
+        Vm.Log[] memory logs = vm.getRecordedLogs(); // KeyRotated only: a completed recovery is not reported as cancelled
+        assertEq(logs.length, 2);
+        assertEq(logs[0].topics[0], PQWallet.KeyRotated.selector);
+        assertEq(logs[1].topics[0], PQWallet.RecoveryFinalized.selector);
+        assertEq(wallet.pkAddr(), address(pk2));
+        assertEq(wallet.pendingPkAddr(), address(0));
+
+        // a guardian change drops a pending proposal; removing the guardian disables recovery
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk1), FAKE_SIG);
+        vm.expectEmit(address(wallet));
+        emit PQWallet.RecoveryCancelled(address(pk1));
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (address(0), 365 days)));
+        assertEq(wallet.pendingPkAddr(), address(0));
+        assertEq(wallet.recoveryDelay(), 0);
+        vm.prank(guardian);
+        vm.expectRevert("only guardian");
+        wallet.proposeRecovery(address(pk1), FAKE_SIG);
+    }
+
+    function testOwnerRotationDropsPendingRecovery() public {
+        address guardian = address(0x6A2D);
+        _asOwner(abi.encodeCall(PQWallet.setGuardian, (guardian, 2 days)));
+        vm.prank(guardian);
+        wallet.proposeRecovery(address(pk2), FAKE_SIG);
+        DummyPKStore pk3 = new DummyPKStore();
+        wallet.rotateKey(address(pk3), 0, FAKE_SIG, FAKE_SIG);
+        assertEq(wallet.pkAddr(), address(pk3));
+        vm.warp(block.timestamp + 2 days);
+        vm.expectRevert("no proposal");
+        wallet.finalizeRecovery();
+    }
+
     function testSupportsInterfaceAndEmptyChecks() public {
         assertTrue(wallet.supportsInterface(0x01ffc9a7)); // ERC165
         assertTrue(wallet.supportsInterface(0x150b7a02)); // ERC721Receiver

@@ -15,7 +15,7 @@ This is a research prototype. It has not been audited and must not hold real fun
 | `pqcert/` | Rust crate: compact certificates (Alg. 1) with the QROM reveal rule. It uses domain-separated Keccak-256 Merkle trees with compact multiproofs and 128-bit coin reduction. Backends: round-3 Dilithium2/3/5 (`crystals-dilithium` 1.0.0), FIPS 204 ML-DSA-44 (`ml-dsa` =0.1.1) and Falcon-512. Includes the benchmark and signature micro-benchmark binaries. | Secs. 6, 9.1–9.2; Tables 5–7; Fig. 2 |
 | `hsbench/` | Benchmark of the synchronized hash-based signatures of Drake et al. (generalized XMSS, target sum) | Table 7 |
 | `net/` | Python certificate implementation over SHA3-256 (`pycert.py`), the multi-process network experiment and the light-client benchmark | Secs. 9.1, 9.4 |
-| `vault/` | Solidity vault and dispute state machine (`PQVault.sol`), Foundry tests and the test-vector generator | Secs. 5, 8, 9.5; Table 8 |
+| `vault/` | Solidity vault and dispute state machine (`PQVault.sol`), Foundry tests and the test-vector generator; also `PQVaultV2.sol` (multi-asset custody) and `wallet/PQWallet.sol` (ML-DSA account with guardian recovery), which are not part of the paper | Secs. 5, 8, 9.5; Table 8 |
 | `sim/` | Model-level Monte Carlo simulations of leader election: fairness, Sybil splitting, steering, epoch seeds, reveal order and fallback proposers | Secs. 7, 9.6; Fig. 3(c) |
 | `analysis/` | Grinding validation, L1 gas model, and the plotting script for all figures | Sec. 9.3; Figs. 2, 3 |
 | `paper/` | LaTeX sources and PDF of the preprint (paper with appendices) | — |
