@@ -48,7 +48,7 @@ Sizes, reveal counts and gas are machine-independent.
 
 ```bash
 cd pqcert
-cargo test --release --locked    # unit tests: |P| <= k_rev, unused reveals, FIPS 204 round trip, exact reveal count
+cargo test --release --locked    # unit tests: |P| <= k_rev, unused reveals, FIPS 204 round trip, reveal count
 cargo build --release --locked
 ./run_bench.sh                       # sizes and times, Fig. 2, Tables 5 and 7 -> results/bench_cloud_local.jsonl
 ./run_fips204_crosscheck.sh          # round-3 Dilithium2 vs FIPS 204 ML-DSA-44 -> results/fips204_crosscheck_local.jsonl
@@ -63,6 +63,10 @@ To run a single configuration, use `./target/release/bench <D2|D3|D5|F512|M44> <
 Every run prints negative tests (tampered signature, shifted interval, dropped reveal, signed weight above `W`, extra unused reveal). All must be `true`.
 
 The reported sizes come from runs with `proven = floor(0.3333 W)`. `run_bench.sh` now passes `1/3` (`floor(W/3)`). This yields the same `k_rev` in all 40 configurations but different coins, so a rerun gives slightly different reveal sets: for example, 81 instead of 94 distinct reveals at N = 2^8. The checks `|P| <= k_rev` and "no unused reveal" were added after the size runs, so `bench_cloud.jsonl` has no `neg_extra_unused_reveal` field.
+
+To reproduce the committed sizes exactly, pass `0.3333` instead of `1/3` to `bench`: all 38 Dilithium rows of `bench_cloud.jsonl` and the six Dilithium rows of `h384.jsonl` then come out identical in every size field (`k`, signers, distinct reveals, certificate bytes, proof hashes). The Falcon-512 rows match only in `k` and the signer count, because Falcon signing is randomized and the reveal set depends on the signatures. `run_h384.sh` still passes `0.3333`.
+
+`h384.jsonl` holds seven rows: the script's last run (Falcon-512 with Keccak-384) was not recorded in the paper run. Table 6 uses only the Dilithium rows.
 
 ### Hash-based baseline (`hsbench/`)
 
@@ -91,9 +95,9 @@ The script:
 1. clones ZKNOX ETHDILITHIUM at the measured commits (NIST verifier `f9f4fe1`, packed verifier `f85ca80`);
 2. generates a real ML-DSA-44 certificate over a 2^16-position attestor list, plus two negative records for the tests (`gen_vectors.py`, about 20 s);
 3. runs the 22 Foundry tests per verifier;
-4. checks the test names and every gas line against `results/vault_*_v4.txt`.
+4. checks the test names and every gas line against `results/vault_*_v5.txt`.
 
-The gas numbers are those of forge 1.5.1; other versions report different gas. If `binaries.soliditylang.org` is blocked, set `SOLC=/path/to/solc-0.8.30 FORGE_FLAGS=--offline`. `vault/README.md` documents the contract API and the manual steps. `results/previous/` holds the outputs of earlier contract versions (`v3`: the same contract without events).
+The gas numbers are those of forge 1.5.1; other versions report different gas. If `binaries.soliditylang.org` is blocked, set `SOLC=/path/to/solc-0.8.30 FORGE_FLAGS=--offline`. `vault/README.md` documents the contract API and the manual steps. `results/previous/` holds the outputs of earlier contract versions (`v3`: the same contract without events, the version measured in the paper; `v4`: with events and a 32-bit `log2fp`).
 
 ### Leader election (`sim/`)
 
@@ -128,9 +132,9 @@ The rows changed by the security fixes (`pqcert` tests, `vault`) were re-verifie
 
 | Component | Check | Result |
 |---|---|---|
-| `pqcert` | `cargo test --release --locked` | 4/4 pass |
+| `pqcert` | `cargo test --release --locked` | 5/5 pass |
 | `pqcert` | Spot runs of `bench` with D2 and M44 | All negative tests true |
-| `vault` | `setup_and_test.sh` (forge 1.5.1) | 22/22 tests per verifier; gas identical to `results/vault_*_v4.txt` |
+| `vault` | `setup_and_test.sh` (forge 1.5.1) | 22/22 tests per verifier; gas identical to `results/vault_*_v5.txt` |
 | `net` | `netexp.py 64 1` | All light clients accept |
 | `net` | `verify_bench.run(n=128)` | Accepts, with the verifier-state checks (`W`, `N`) enabled |
 | `hsbench` | Build | Builds against hash-sig `e66a485` |

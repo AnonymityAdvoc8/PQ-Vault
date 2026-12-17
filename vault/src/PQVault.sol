@@ -302,13 +302,14 @@ contract PQVault {
         }
     }
 
-    /// log2 of a 64.64 fixed-point number x >= 1, result in 64.64 (32 fractional bits of precision).
+    /// log2(x / 2^64) in 64.64 fixed point, truncated at every step (never above the true value). pqcert, pycert and
+    /// gen_vectors.py port this function bit for bit, so every verifier derives the same k from (Ws, Wp).
     function log2fp(uint256 x) public pure returns (uint256 r) {
         require(x >= 1 << 64, "x<1");
         uint256 n = 0; uint256 y = x >> 64;
         while (y > 1) { y >>= 1; n++; }
         r = n << 64; y = x >> n;
-        for (uint256 i = 0; i < 32; i++) {
+        for (uint256 i = 0; i < 64; i++) {
             y = (y * y) >> 64;
             if (y >= 2 << 64) { y >>= 1; r |= uint256(1) << (63 - i); }
         }

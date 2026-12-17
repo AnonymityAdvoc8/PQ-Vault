@@ -475,6 +475,10 @@ contract PQVaultTest is PQVaultBase {
     function testLog2() public view {
         uint256 g = gasleft(); uint256 r = vault.log2fp((uint256(3) << 64)); uint256 used = g - gasleft();
         console.log("log2(3) * 1e6 and gas:", (r * 1e6) >> 64, used);
+        assertEq(r, 0x195c01a39fbd6879f); // same constant in pqcert and pycert: one rule everywhere
+        // the paper's ceiling is 261 for this pair; the truncated logarithm gives 262, here and off chain
+        uint256 l = vault.log2fp((uint256(20047864220) << 64) / 10050588411);
+        assertEq((vault.TARGET_FP() + l - 1) / l, 262);
     }
 
     // a challenge that is still open when the proposal is rejected on another index gets its bond back, once

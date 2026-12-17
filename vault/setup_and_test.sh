@@ -12,8 +12,10 @@
 # The Python packages of the ZKNOX reference signer come from requirements-signer.txt: the packages of
 # its requirements.txt at NIST_COMMIT, with exact versions.
 #
+# It also runs the PQVaultV2 and PQWallet tests in the NIST checkout (no gas comparison for those).
+#
 # Output: results/vault_nist_local.txt and results/vault_packed_local.txt. Their test names and GAS/OPENALL
-# lines must match results/vault_nist_v4.txt and results/vault_packed_v4.txt (checked at the end).
+# lines must match results/vault_nist_v5.txt and results/vault_packed_v5.txt (checked at the end).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,6 +49,13 @@ prepare nist main "$NIST_COMMIT" PQVault_nist.t.sol \
 prepare packed exp/packed-verifier "$PACKED_COMMIT" PQVault_packed.t.sol \
   'fs_permissions = [{ access = "read", path = "./vault" }, { access = "read", path = "./test" }]'
 
+# PQVaultV2 and PQWallet: built and tested in the NIST checkout (the e2e test uses its verifier and vectors.bin)
+mkdir -p "$WORK/nist/src/interfaces" "$WORK/nist/src/wallet"
+cp "$HERE/src/PQVaultV2.sol" "$WORK/nist/src/"
+cp "$HERE"/src/interfaces/*.sol "$WORK/nist/src/interfaces/"
+cp "$HERE"/src/wallet/*.sol "$WORK/nist/src/wallet/"
+cp "$HERE/test/PQVaultV2.t.sol" "$HERE"/test/PQWallet*.t.sol "$WORK/nist/test/"
+
 # ZKNOX python signer, used by gen_vectors.py. An existing environment is brought to the pinned versions.
 PY="$WORK/nist/pythonref/myenv/bin/python"
 [ -x "$PY" ] || python3 -m venv "$WORK/nist/pythonref/myenv"
@@ -64,13 +73,14 @@ run() {  # $1 = dir, $2 = test file, $3 = output
 }
 run nist PQVault_nist.t.sol vault_nist_local.txt
 run packed PQVault_packed.t.sol vault_packed_local.txt
+(cd "$WORK/nist" && forge test ${USE[@]+"${USE[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} --match-path 'test/{PQVaultV2,PQWallet}*.t.sol')
 
 # The gas of a fuzz test (runs, mean, median) changes with its random inputs and is not compared.
 strip() { grep -E 'GAS|OPENALL|\[PASS\]|\[FAIL' "$1" | sed -E 's/ \(gas: [0-9]+\)//; s/ \(runs: [0-9]+, [^)]*\)//'; }
 for v in nist packed; do
-  if diff <(strip "$HERE/results/vault_${v}_local.txt") <(strip "$HERE/results/vault_${v}_v4.txt") >/dev/null; then
-    echo "$v: tests and gas identical to results/vault_${v}_v4.txt"
+  if diff <(strip "$HERE/results/vault_${v}_local.txt") <(strip "$HERE/results/vault_${v}_v5.txt") >/dev/null; then
+    echo "$v: tests and gas identical to results/vault_${v}_v5.txt"
   else
-    echo "$v: results differ from results/vault_${v}_v4.txt"; exit 1
+    echo "$v: results differ from results/vault_${v}_v5.txt"; exit 1
   fi
 done

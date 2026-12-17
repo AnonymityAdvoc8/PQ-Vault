@@ -42,7 +42,7 @@ fn main() {
     let t_sign_total = t1.elapsed().as_secs_f64();
     let nsign = signer.iter().filter(|x| **x).count();
     // single-thread per-signature cost
-    let t2 = Instant::now(); let m = 50.min(n); for i in 0..m { let _ = scheme.sign(&keys[i].1, &msg); } let t_sign1 = t2.elapsed().as_secs_f64() / m as f64;
+    let t2 = Instant::now(); let m = 50.min(n); for k in keys.iter().take(m) { let _ = scheme.sign(&k.1, &msg); } let t_sign1 = t2.elapsed().as_secs_f64() / m as f64;
     let proven = if proven_exact_third { total / 3 } else { (proven_frac * total as f64) as u64 };
     let p = Params { msg: &msg, proven, lambda, log2q, model, total, n, min_ratio: 1.1 };
     let mut tb = vec![]; let mut tv = vec![]; let mut cert = None;
@@ -69,4 +69,36 @@ fn main() {
         "build_ms_median": tb[reps / 2] * 1e3, "verify_ms_median": tv[reps / 2] * 1e3,
         "neg_tamper_sig": neg1, "neg_tamper_interval": neg2, "neg_drop_reveal": neg3, "neg_signed_gt_total": neg4, "neg_extra_unused_reveal": neg5
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On every (Ws, Wp) the benchmark weight sets can produce (each signer prefix with Ws >= 1.1 Wp, for both proven
+    /// thresholds the committed runs used), the integer rule gives the count of the floating-point rule the stored
+    /// results were measured with, so no committed k changes.
+    #[test]
+    fn reveal_rule_keeps_the_committed_counts() {
+        let mut pairs = 0;
+        for dist in ["uniform", "lognormal", "zipf"] { for n in [256usize, 1024, 4096, 16384, 65536] {
+            let mut rng = StdRng::seed_from_u64(42);
+            let w = weights(n, dist, &mut rng); let total: u64 = w.iter().sum();
+            let mut order: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() { let j = rng.gen_range(0..=i); order.swap(i, j); }
+            for proven in [total / 3, (0.3333 * total as f64) as u64] {
+                let mut acc = 0u64;
+                for &i in &order {
+                    acc += w[i];
+                    if (acc as f64) < 1.1 * proven as f64 { continue; }
+                    for (model, num) in [(Model::Classical, 192.0), (Model::Qrom, 260.0)] {
+                        let float = (num / (acc as f64 / proven as f64).log2()).ceil() as usize;
+                        assert_eq!(num_reveals(128.0, 64.0, acc, proven, model), float, "{} {} Ws = {}, Wp = {}", dist, n, acc, proven);
+                    }
+                    pairs += 1;
+                }
+            }
+        } }
+        assert_eq!(pairs, 320_376);
+    }
 }

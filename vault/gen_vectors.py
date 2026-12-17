@@ -42,7 +42,7 @@ def log2fp(x):  # bit-exact port of PQVault.log2fp (64.64 fixed point)
     n, y = 0, x >> 64
     while y > 1: y >>= 1; n += 1
     r, y = n << 64, x >> n
-    for i in range(32):
+    for i in range(64):
         y = (y * y) >> 64
         if y >= 2 << 64: y >>= 1; r |= 1 << (63 - i)
     return r

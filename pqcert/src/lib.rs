@@ -122,66 +122,38 @@ pub enum Model { Classical, Qrom }
 
 /// Number of reveals. Classical: Micali et al. (lambda + log2 q)/log2(Ws/Wp).
 /// QROM (this work, Thm. 6): (lambda + 2 log2 q + kappa_Q)/log2(Ws/Wp), kappa_Q = 4 >= log2(12) (explicit CMS lifting constant).
-/// With integer parameters the count is exact (`reveals_exact`). In floating point, (2^61 - 1)/2^60 rounds to 2
-/// and the count comes out one below the rule.
+/// With integer parameters the count comes from `reveals_fp`, the same integer rule as the vault's `propose`. In floating
+/// point, (2^61 - 1)/2^60 rounds to 2 and the count comes out one below the rule.
 pub fn num_reveals(lambda: f64, log2q: f64, signed: u64, proven: u64, model: Model) -> usize {
     assert!(signed > proven);
     let num = match model { Model::Classical => lambda + log2q, Model::Qrom => lambda + 2.0 * log2q + 4.0 };
     if num.fract() != 0.0 || num > u32::MAX as f64 { return (num / (signed as f64 / proven as f64).log2()).ceil() as usize; }
-    reveals_exact(signed, proven, num as u32)
+    reveals_fp(signed, proven, num as u32)
 }
 
-/// Smallest k >= 1 with signed^k >= 2^num * proven^k, i.e. ceil(num / log2(signed/proven)) without rounding error.
+/// Smallest k >= 1 with k * log2fp(signed/proven) >= num * 2^64: bit for bit the rule of PQVault.propose, pycert and
+/// gen_vectors.py. log2fp only rounds down, so k is never below the paper's ceil(num / log2(signed/proven)); it is one
+/// above it when that quotient is within about 2^-57 (relative) of an integer, e.g. 20047864220 / 10050588411 (262, not 261).
 /// 0 if proven = 0: no threshold gives a sound count, and the verifier rejects every certificate, as with the float rule.
-pub fn reveals_exact(signed: u64, proven: u64, num: u32) -> usize {
+pub fn reveals_fp(signed: u64, proven: u64, num: u32) -> usize {
     if proven == 0 { return 0; }
-    let l = log2_fp63(signed, proven); // l / 2^63 <= log2(signed/proven), by less than 2^-55
-    if l == 0 { return (num as f64 / (signed as f64 / proven as f64).log2()).ceil() as usize; } // ratio below 1 + 2^-63
-    let k = ((num as u128) << 63).div_ceil(l);
-    if k > 1 << 20 { return k as usize; } // not a feasible certificate; leave the estimate
-    let k = k as usize;
-    // (k - 1) * l < num * 2^63 <= k * l, so k is exact unless (k - 1) is within the rounding error of the threshold
-    if k > 1 && (k as u128 - 1) * (l + (1 << 8)) >= (num as u128) << 63 && pow_ge(signed, proven, num, k - 1) { k - 1 } else { k }
+    let l = log2fp(((signed as u128) << 64) / proven as u128);
+    if l == 0 { return (num as f64 / (signed as f64 / proven as f64).log2()).ceil() as usize; } // ratio below 1 + 2^-64
+    ((num as u128) << 64).div_ceil(l) as usize
 }
 
-/// log2(num / den) * 2^63 in u128 fixed point, truncated at every step: never above the true value, at most 2^-55 below it.
-fn log2_fp63(num: u64, den: u64) -> u128 {
-    let x = ((num as u128) << 63) / den as u128;
-    let mut n = 0; let mut y = x >> 63;
-    while y > 1 { y >>= 1; n += 1; }
-    let mut r = (n as u128) << 63; let mut y = x >> n;
-    for i in 0..63 {
-        y = (y * y) >> 63;
-        if y >= 2u128 << 63 { y >>= 1; r |= 1u128 << (62 - i); }
+/// log2(x / 2^64) * 2^64 for x >= 2^64 (0 below), truncated at every step: a port of PQVault.log2fp.
+pub fn log2fp(x: u128) -> u128 {
+    if x < 1 << 64 { return 0; }
+    let mut n = 0; let mut t = x >> 64;
+    while t > 1 { t >>= 1; n += 1; }
+    let mut r = (n as u128) << 64; let mut y = x >> n; // y in [2^64, 2^65)
+    for i in 0..64 {
+        let lo = y - (1 << 64); // y^2 >> 64 = 2^64 + 2 lo + (lo^2 >> 64): y^2 itself does not fit in u128
+        y = (1 << 64) + 2 * lo + ((lo * lo) >> 64);
+        if y >= 2 << 64 { y >>= 1; r |= 1 << (63 - i); }
     }
     r
-}
-
-/// signed^k >= 2^num * proven^k, with big integers held as little-endian u64 limbs.
-fn pow_ge(signed: u64, proven: u64, num: u32, k: usize) -> bool {
-    // (2^a u)^k >= 2^num (2^b v)^k  <=>  u^k * 2^max(0, -e) >= v^k * 2^max(0, e),  e = num + k (b - a)
-    let (a, b) = (signed.trailing_zeros(), proven.trailing_zeros());
-    let e = num as i128 + k as i128 * (b as i128 - a as i128);
-    let pow = |base: u64| {
-        let mut v = vec![1u64];
-        for _ in 0..k {
-            let mut c = 0u128;
-            for l in v.iter_mut() { let t = *l as u128 * base as u128 + c; *l = t as u64; c = t >> 64; }
-            if c != 0 { v.push(c as u64); }
-        }
-        v
-    };
-    let shl = |v: &mut Vec<u64>, bits: usize| {
-        if bits % 64 != 0 {
-            let mut c = 0u64;
-            for l in v.iter_mut() { let t = (*l << (bits % 64)) | c; c = *l >> (64 - bits % 64); *l = t; }
-            if c != 0 { v.push(c); }
-        }
-        if bits / 64 != 0 { let mut w = vec![0u64; bits / 64]; w.append(v); *v = w; }
-    };
-    let (mut left, mut right) = (pow(signed >> a), pow(proven >> b));
-    if e >= 0 { shl(&mut right, e as usize); } else { shl(&mut left, (-e) as usize); }
-    left.len().cmp(&right.len()).then_with(|| left.iter().rev().cmp(right.iter().rev())) != std::cmp::Ordering::Less
 }
 
 pub fn coin(j: u64, r_sig: &H, r_att: &H, signed: u64, proven: u64, msg: &[u8], n: u64) -> u64 {
@@ -253,7 +225,7 @@ pub fn verify(p: &Params, scheme: sig::Scheme, r_att: &H, cert: &Certificate) ->
     for w in cert.reveals.windows(2) { if w[0].pos >= w[1].pos { return Err("unsorted reveals".into()); } }
     for r in &cert.reveals {
         if r.pos >= cert.n { return Err("pos out of range".into()); }
-        if r.weight == 0 || r.l.checked_add(r.weight).map_or(true, |e| e > cert.signed) { return Err("bad interval".into()); }
+        if r.weight == 0 || r.l.checked_add(r.weight).is_none_or(|e| e > cert.signed) { return Err("bad interval".into()); }
     }
     // every coin must fall in some revealed interval, and every reveal must cover at least one coin
     let mut used = vec![false; cert.reveals.len()];
@@ -331,24 +303,27 @@ mod tests {
     }
 
     #[test]
-    fn reveal_rule_is_exact() {
-        // expected counts computed with Python integers: the smallest k with signed^k >= 2^num * proven^k
+    fn reveal_rule_never_under_counts() {
+        // (signed, proven, num, exact): exact is the smallest k with signed^k >= 2^num * proven^k, computed with Python integers.
+        // reveals_fp equals it except for the first convergent below, where it is one above.
+        assert_eq!(log2fp(3 << 64), 0x195c01a39fbd6879f); // same constant in testLog2 (PQVault) and pycert: one rule everywhere
         let cases: [(u64, u64, u32, usize); 18] = [
             (8, 4, 260, 260), (5, 1, 260, 112), (3, 1, 260, 165), (11, 10, 260, 1891), (10, 9, 260, 1711), (4, 3, 260, 627), (7, 3, 260, 213),
             (1 << 52, 1, 260, 5), ((1 << 52) - 1, 1, 260, 6),
             // (2^61 - 1)/2^60 rounds to 2 in floating point, which returned 260
             (1 << 61, 1 << 60, 260, 260), ((1 << 61) - 1, 1 << 60, 260, 261), ((1 << 61) + 1, 1 << 60, 260, 260),
             ((1 << 54) - 1, 1 << 53, 260, 261), (u64::MAX, 1 << 63, 260, 261),
-            // convergents of 2^(260/261) from above and from below: closer to the threshold than a 63-bit log resolves.
+            // convergents of 2^(260/261) from above and from below: closer to the threshold than a 64-bit log resolves.
             // The float rule returned 261 for the second one.
             (20047864220, 10050588411, 260, 261), (21140172809, 10598195075, 260, 262),
             (1 << 61, 1 << 60, 192, 192), ((1 << 61) - 1, 1 << 60, 192, 193),
         ];
-        for (signed, proven, num, k) in cases {
-            assert_eq!(reveals_exact(signed, proven, num), k, "Ws = {}, Wp = {}, num = {}", signed, proven, num);
+        for (signed, proven, num, exact) in cases {
+            let k = exact + (signed == 20047864220) as usize;
+            assert_eq!(reveals_fp(signed, proven, num), k, "Ws = {}, Wp = {}, num = {}", signed, proven, num);
             assert_eq!(num_reveals(128.0, 64.0, signed, proven, if num == 192 { Model::Classical } else { Model::Qrom }), k);
         }
-        assert_eq!(reveals_exact(5, 0, 260), 0);                 // no threshold: nothing is accepted
+        assert_eq!(reveals_fp(5, 0, 260), 0);                    // no threshold: nothing is accepted
         assert_eq!(num_reveals(127.5, 64.0, 8, 4, Model::Qrom), 260); // non-integral parameters keep the float rule
     }
 
@@ -374,7 +349,7 @@ mod tests {
         for _ in 0..50000 {
             let s = rng.gen_range(2u64..=64); let p = rng.gen_range(1u64..s); let num = rng.gen_range(1u32..=12);
             if let Some(k) = reference(s, p, num) {
-                assert_eq!(reveals_exact(s, p, num), k, "Ws = {}, Wp = {}, num = {}", s, p, num);
+                assert_eq!(reveals_fp(s, p, num), k, "Ws = {}, Wp = {}, num = {}", s, p, num);
                 checked += 1;
             }
         }
