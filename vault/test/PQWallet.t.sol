@@ -224,10 +224,16 @@ contract PQWalletTest is Test {
         vm.expectRevert("only entryPoint");
         wallet.rotateKeyFromEntryPoint(address(pk2), FAKE_SIG);
 
-        // Missing/invalid proof-of-possession from pk2 reverts
+        // Missing proof-of-possession from pk2 reverts
         vm.prank(entryPoint);
         vm.expectRevert("bad new sig");
         wallet.rotateKeyFromEntryPoint(address(pk2), "");
+
+        // So does a signature that is not over the proof-of-possession digest (the mock checks digests from here on)
+        mldsa.setExpected(address(pk2), keccak256("some other message"));
+        vm.prank(entryPoint);
+        vm.expectRevert("bad new sig");
+        wallet.rotateKeyFromEntryPoint(address(pk2), FAKE_SIG);
 
         // Valid proof-of-possession from pk2 succeeds
         bytes32 pop = wallet.rotatePoPDigest(address(pk2), wallet.nonce());
